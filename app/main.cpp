@@ -1,0 +1,186 @@
+// SDL2 + Dear ImGui entry point shared by the Linux and WebAssembly builds.
+#include <SDL.h>
+
+#include <cstdio>
+
+#include "app.h"
+#include "imgui.h"
+#include "imgui_impl_sdl2.h"
+#include "imgui_impl_sdlrenderer2.h"
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/html5.h>
+#endif
+
+void draw_ui();
+void load_config();
+void save_config();
+void handle_shortcuts();
+
+namespace {
+#include "font_roboto.inc"
+
+SDL_Window* g_window = nullptr;
+SDL_Renderer* g_renderer = nullptr;
+SDL_AudioDeviceID g_audio = 0;
+
+void audio_cb(void*, Uint8* stream, int len) {
+    app().player->render((int16_t*)stream, len / 4);
+}
+
+void frame() {
+#ifdef __EMSCRIPTEN__
+    // Keep the SDL window in sync with the CSS size of the canvas.
+    double cw, ch;
+    emscripten_get_element_css_size("#canvas", &cw, &ch);
+    int w, h;
+    SDL_GetWindowSize(g_window, &w, &h);
+    if ((int)cw != w || (int)ch != h) SDL_SetWindowSize(g_window, (int)cw, (int)ch);
+#endif
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        ImGui_ImplSDL2_ProcessEvent(&e);
+        if (e.type == SDL_QUIT) app().quit = true;
+        if (e.type == SDL_DROPFILE) {
+            std::string path = e.drop.file;
+            SDL_free(e.drop.file);
+            platform::read_bytes(path, [path](bool ok, std::vector<uint8_t> d) {
+                if (!ok) {
+                    app().status = "Cannot read " + path;
+                    return;
+                }
+                auto data = std::make_shared<std::vector<uint8_t>>(std::move(d));
+                app().add_file(path, "", data, true, true);
+            });
+        }
+    }
+    app().update();
+
+    ImGui_ImplSDLRenderer2_NewFrame();
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
+    handle_shortcuts();
+    draw_ui();
+    ImGui::Render();
+    SDL_SetRenderDrawColor(g_renderer, 18, 18, 24, 255);
+    SDL_RenderClear(g_renderer);
+    ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), g_renderer);
+    SDL_RenderPresent(g_renderer);
+}
+
+void apply_style() {
+    ImGuiStyle& s = ImGui::GetStyle();
+    ImGui::StyleColorsDark(&s);
+    s.WindowRounding = 0;
+    s.FrameRounding = 4;
+    s.GrabRounding = 4;
+    s.TabRounding = 4;
+    s.FramePadding = ImVec2(8, 4);
+    s.ItemSpacing = ImVec2(8, 6);
+    ImVec4* c = s.Colors;
+    ImVec4 accent(0.42f, 0.36f, 0.85f, 1.0f); // SNES purple
+    c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.07f, 0.09f, 1);
+    c[ImGuiCol_ChildBg] = ImVec4(0.09f, 0.09f, 0.12f, 1);
+    c[ImGuiCol_FrameBg] = ImVec4(0.14f, 0.14f, 0.18f, 1);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.19f, 0.27f, 1);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.25f, 0.23f, 0.36f, 1);
+    c[ImGuiCol_Button] = ImVec4(0.18f, 0.17f, 0.26f, 1);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.30f, 0.27f, 0.50f, 1);
+    c[ImGuiCol_ButtonActive] = accent;
+    c[ImGuiCol_Header] = ImVec4(0.26f, 0.23f, 0.45f, 1);
+    c[ImGuiCol_HeaderHovered] = ImVec4(0.32f, 0.28f, 0.58f, 1);
+    c[ImGuiCol_HeaderActive] = accent;
+    c[ImGuiCol_SliderGrab] = accent;
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.55f, 0.50f, 0.95f, 1);
+    c[ImGuiCol_CheckMark] = ImVec4(0.65f, 0.60f, 1.0f, 1);
+    c[ImGuiCol_Tab] = ImVec4(0.14f, 0.13f, 0.20f, 1);
+    c[ImGuiCol_TabHovered] = ImVec4(0.32f, 0.28f, 0.58f, 1);
+    c[ImGuiCol_TabSelected] = ImVec4(0.26f, 0.23f, 0.45f, 1);
+    c[ImGuiCol_PlotHistogram] = accent;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1");
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
+
+    SDL_AudioSpec want{}, have{};
+    want.freq = 48000;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+#ifdef __EMSCRIPTEN__
+    want.samples = 2048;
+#else
+    want.samples = 1024;
+#endif
+    want.callback = audio_cb;
+    // Player must exist before the device starts calling back.
+    app().player.reset(new SpcPlayer(want.freq));
+    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+    if (!g_audio) {
+        fprintf(stderr, "SDL_OpenAudioDevice: %s\n", SDL_GetError());
+    } else if (have.freq != want.freq) {
+        SDL_LockAudioDevice(g_audio);
+        app().player.reset(new SpcPlayer(have.freq));
+        SDL_UnlockAudioDevice(g_audio);
+    }
+
+    g_window = SDL_CreateWindow("SNES SPC700 Player", SDL_WINDOWPOS_CENTERED,
+                                SDL_WINDOWPOS_CENTERED, 820, 720,
+                                SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!g_window) {
+        fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
+        return 1;
+    }
+    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
+    if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, 0);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    apply_style();
+
+    io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
+                                             roboto_medium_compressed_size, 16.0f);
+
+    ImGui_ImplSDL2_InitForSDLRenderer(g_window, g_renderer);
+    ImGui_ImplSDLRenderer2_Init(g_renderer);
+
+    platform::init();
+    load_config();
+    app().apply_settings();
+
+    // Files given on the command line are queued and the first one played.
+    for (int i = 1; i < argc; ++i) {
+        std::string path = argv[i];
+        bool first = i == 1;
+        platform::read_bytes(path, [path, first](bool ok, std::vector<uint8_t> d) {
+            if (!ok) return;
+            auto data = std::make_shared<std::vector<uint8_t>>(std::move(d));
+            app().add_file(path, "", data, first, true);
+        });
+    }
+    if (g_audio) SDL_PauseAudioDevice(g_audio, 0);
+
+#ifdef __EMSCRIPTEN__
+    emscripten_set_main_loop(frame, 0, true);
+#else
+    while (!app().quit) frame();
+    save_config();
+    SDL_CloseAudioDevice(g_audio);
+    ImGui_ImplSDLRenderer2_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext();
+    SDL_DestroyRenderer(g_renderer);
+    SDL_DestroyWindow(g_window);
+    SDL_Quit();
+#endif
+    return 0;
+}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SNES SPC700 Player
+Comment=Play SNES SPC music files
+Exec=spcplay %F
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/x-spc;

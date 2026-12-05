@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SNES SPC700 Player</title>
+<meta name="description" content="Play SNES SPC music files in your browser — open your own .spc or pick one from the library.">
+<style>
+  :root { color-scheme: dark; --bg: #121218; --fg: #d8d4ff; --accent: #6b5cd9; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); overflow: hidden;
+               font: 15px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; outline: none; }
+  #overlay { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 12px;
+             align-items: center; justify-content: center; background: var(--bg); z-index: 2; }
+  #overlay.hidden { display: none; }
+  .spinner { width: 36px; height: 36px; border: 4px solid #2a2840; border-top-color: var(--accent);
+             border-radius: 50%; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #drop { position: fixed; inset: 12px; border: 3px dashed var(--accent); border-radius: 12px;
+          display: none; align-items: center; justify-content: center; font-size: 22px;
+          background: rgba(18, 18, 24, 0.85); z-index: 3; pointer-events: none; }
+  #drop.show { display: flex; }
+  #file { display: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="overlay"><div class="spinner"></div><div id="status">Loading SNES SPC700 Player…</div></div>
+<div id="drop">Drop .spc files or playlists to play</div>
+<input id="file" type="file" multiple accept=".spc,.SPC,.sp0,.sp1,.sp2,.sp3,.m3u,.stk,.lst">
+<script>
+  const canvas = document.getElementById("canvas");
+  const overlay = document.getElementById("overlay");
+  const statusEl = document.getElementById("status");
+  const fileInput = document.getElementById("file");
+  const drop = document.getElementById("drop");
+
+  var Module = {
+    canvas,
+    print: (t) => console.log(t),
+    printErr: (t) => console.warn(t),
+    setStatus: (t) => { if (t) statusEl.textContent = t; },
+    onRuntimeInitialized: () => { overlay.classList.add("hidden"); canvas.focus(); },
+  };
+
+  async function sendFiles(files) {
+    let first = true;
+    for (const f of files) {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      const ptr = Module._malloc(buf.length);
+      Module.HEAPU8.set(buf, ptr);
+      // ownership of ptr passes to C++ (freed there)
+      Module.ccall("web_open_file", null, ["string", "number", "number", "number"],
+                   [f.name, ptr, buf.length, first ? 1 : 0]);
+      first = false;
+    }
+    canvas.focus();
+  }
+
+  window.spcOpenPicker = () => { fileInput.value = ""; fileInput.click(); };
+  fileInput.addEventListener("change", () => sendFiles([...fileInput.files]));
+
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; drop.classList.add("show"); });
+  window.addEventListener("dragleave", (e) => { e.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; drop.classList.remove("show"); } });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault(); dragDepth = 0; drop.classList.remove("show");
+    if (e.dataTransfer && e.dataTransfer.files.length) sendFiles([...e.dataTransfer.files]);
+  });
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
