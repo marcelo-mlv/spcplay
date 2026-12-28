@@ -235,13 +235,25 @@
     return `Downloaded ${base}.mp4 (${vcodec === "avc" ? "H.264" : vcodec.toUpperCase()} + ${acodec ? acodec.toUpperCase() : "no audio"})`;
   }
 
+  // Ask before leaving the page while an export is rendering (the browser
+  // shows its own generic "Leave site?" dialog).
+  let exporting = false;
+  window.addEventListener("beforeunload", (e) => {
+    if (!exporting) return;
+    e.preventDefault();
+    e.returnValue = "";
+  });
+
   window.spcExportRun = async (kind, format, w, h, fps, rate, kbps, ntracks, base) => {
+    exporting = true;
     try {
       const msg = kind === 1 ? await exportVideo(w, h, fps, rate, base) : await exportAudio(format, rate, kbps, ntracks, base);
       Module.ccall("exp_done", null, ["number", "string"], [1, msg]);
     } catch (e) {
       console.error(e);
       Module.ccall("exp_done", null, ["number", "string"], [0, "Export failed: " + (e && e.message ? e.message : e)]);
+    } finally {
+      exporting = false;
     }
   };
 </script>

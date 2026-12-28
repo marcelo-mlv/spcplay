@@ -24,6 +24,33 @@ namespace {
 #include "font_roboto.inc"
 
 SDL_Window* g_window = nullptr;
+
+// Closing the window while an export is rendering: ask first (system message
+// box). If the user quits anyway, cancel the export and give it a moment to
+// stop ffmpeg and delete its temporary files.
+static bool confirm_quit() {
+    if (!platform::export_status().running) return true;
+#ifdef __EMSCRIPTEN__
+    return true; // the page's beforeunload handler asks instead
+#else
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Keep exporting"},
+        {0, 1, "Quit anyway"},
+    };
+    const SDL_MessageBoxData box = {
+        SDL_MESSAGEBOX_WARNING, g_window, "Export in progress",
+        "A video/audio export is still rendering.\n"
+        "If you quit now it will be cancelled and the file will not be saved.\n\n"
+        "Are you sure you want to quit?",
+        SDL_arraysize(buttons), buttons, nullptr};
+    int choice = 0;
+    if (SDL_ShowMessageBox(&box, &choice) != 0) choice = 1; // no dialog available: just quit
+    if (choice != 1) return false;
+    platform::cancel_export();
+    for (int i = 0; i < 100 && platform::export_status().running; ++i) SDL_Delay(50);
+    return true;
+#endif
+}
 SDL_Renderer* g_renderer = nullptr;
 SDL_AudioDeviceID g_audio = 0;
 
@@ -51,7 +78,7 @@ void frame() {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         ImGui_ImplSDL2_ProcessEvent(&e);
-        if (e.type == SDL_QUIT) app().quit = true;
+        if (e.type == SDL_QUIT && confirm_quit()) app().quit = true;
         if (e.type == SDL_DROPFILE) {
             std::string path = e.drop.file;
             SDL_free(e.drop.file);
