@@ -191,7 +191,7 @@ void save_config() {
     App& a = app();
     const PlayerSettings& s = a.settings;
     std::ostringstream o;
-    o << "speed=" << s.speed << "\npitch=" << s.pitch << "\namp=" << s.amp << "\nvolume=" << s.volume
+    o << "speed=" << s.speed << "\ntranspose=" << s.transpose << "\namp=" << s.amp << "\nvolume=" << s.volume
       << "\nseparation=" << s.separation << "\necho=" << s.echo << "\nsurround=" << s.surround
       << "\nendless=" << (s.length_mode == LengthMode::Endless) << "\ndeflen=" << s.default_length_ms
       << "\ndeffade=" << s.default_fade_ms << "\nsilence=" << s.silence_detect
@@ -214,7 +214,7 @@ void load_config() {
         std::string k = line.substr(0, eq);
         double v = atof(line.c_str() + eq + 1);
         if (k == "speed") s.speed = v;
-        else if (k == "pitch") s.pitch = v;
+        else if (k == "transpose") s.transpose = v;
         else if (k == "amp") s.amp = v;
         else if (k == "volume") s.volume = v;
         else if (k == "separation") s.separation = v;
@@ -262,6 +262,8 @@ void handle_shortcuts() {
 
     if (ctrl && pressed(ImGuiKey_LeftArrow, true)) { a.settings.speed = std::max(0.25, a.settings.speed - 0.05); a.apply_settings(); }
     if (ctrl && pressed(ImGuiKey_RightArrow, true)) { a.settings.speed = std::min(4.0, a.settings.speed + 0.05); a.apply_settings(); }
+    if (!ctrl && !alt && pressed(ImGuiKey_LeftBracket, true)) { a.settings.transpose = std::max(-12.0, std::round(a.settings.transpose) - 1); a.apply_settings(); }
+    if (!ctrl && !alt && pressed(ImGuiKey_RightBracket, true)) { a.settings.transpose = std::min(12.0, std::round(a.settings.transpose) + 1); a.apply_settings(); }
     if (shift && pressed(ImGuiKey_LeftArrow, true)) p.seek(pos - a.seek_step_ms);
     if (shift && pressed(ImGuiKey_RightArrow, true)) p.seek(pos + a.seek_step_ms);
     if (shift && pressed(ImGuiKey_UpArrow)) a.next(-1);
@@ -462,7 +464,7 @@ void draw_channels(const PlayerSnapshot& s) {
         ImGui::TableNextColumn();
         if (vs.pitch > 0) {
             // semitones relative to the sample's native rate (pitch 0x1000)
-            double semis = 12.0 * std::log2(vs.pitch / 4096.0);
+            double semis = 12.0 * std::log2(vs.pitch / 4096.0) + app().settings.transpose;
             ImGui::Text("%+.1f", semis);
         } else {
             ImGui::TextDisabled("-");
@@ -486,7 +488,7 @@ void draw_settings() {
     App& a = app();
     PlayerSettings& st = a.settings;
     bool changed = false;
-    float speed = (float)st.speed * 100, pitch = (float)st.pitch * 100, amp = (float)st.amp * 100,
+    float speed = (float)st.speed * 100, amp = (float)st.amp * 100,
           sep = (float)st.separation * 100;
     auto slider = [&](const char* label, float* v, float lo, float hi, const char* fmt, float def) {
         ImGui::PushID(label);
@@ -500,12 +502,30 @@ void draw_settings() {
         changed |= c;
     };
     slider("Speed (tempo)", &speed, 25, 400, "%.0f%%", 100);
-    slider("Pitch", &pitch, 50, 200, "%.1f%%", 100);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Resamples the output: changes key and speed together");
+    {
+        // Key in whole semitones (+ optional cents), applied inside the DSP like
+        // the original player: the sample playback rate changes, timing does not.
+        ImGui::PushID("transpose");
+        ImGui::TextUnformatted("Key (transpose)");
+        ImGui::SameLine(130);
+        int semis = (int)std::lround(st.transpose);
+        int cents = (int)std::lround((st.transpose - semis) * 100);
+        const float w = ImGui::GetContentRegionAvail().x - 70;
+        ImGui::SetNextItemWidth(w * 0.62f);
+        bool c = ImGui::SliderInt("##semi", &semis, -12, 12, semis == 0 ? "0 semitones" : "%+d semitones");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Shifts the key without changing speed ([ / ] keys). Right-click a slider to type a value.");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 70);
+        c |= ImGui::SliderInt("##cents", &cents, -50, 50, cents == 0 ? "0 cents" : "%+d cents");
+        ImGui::SameLine();
+        if (ImGui::Button("Reset", ImVec2(-1, 0))) { semis = 0; cents = 0; c = true; }
+        if (c) { st.transpose = semis + cents / 100.0; changed = true; }
+        ImGui::PopID();
+    }
     slider("Amplification", &amp, 0, 400, "%.0f%%", 100);
     slider("Stereo separation", &sep, 0, 200, "%.0f%%", 100);
     st.speed = speed / 100;
-    st.pitch = pitch / 100;
     st.amp = amp / 100;
     st.separation = sep / 100;
     changed |= ImGui::Checkbox("Echo", &st.echo);
@@ -852,7 +872,7 @@ void draw_export(const PlayerSnapshot& s) {
     } else {
         ImGui::TextDisabled("song length: %s + %s fade", fmt_time(s.length_ms).c_str(), fmt_time(s.fade_ms).c_str());
     }
-    ImGui::TextDisabled("Speed, pitch, amplification, echo and muted channels follow the current settings.");
+    ImGui::TextDisabled("Speed, key, amplification, echo and muted channels follow the current settings.");
 
     // ---- video
     ImGui::SeparatorText("Oscilloscope video (MP4)");
@@ -982,6 +1002,7 @@ void draw_ui() {
                 "Shift+Up / Down     Previous / next\n"
                 "Shift+Left / Right  Seek -5 s / +5 s\n"
                 "Ctrl+Left / Right   Speed -5% / +5%\n"
+                "[ / ]               Key -1 / +1 semitone\n"
                 "Alt+Up / Down       Volume\n"
                 "Up / Down, Enter    Select / play in playlist\n"
                 "Ctrl+Up / Down      Move playlist item\n"

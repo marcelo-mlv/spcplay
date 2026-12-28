@@ -47,7 +47,7 @@ enum class LengthMode {
 
 struct PlayerSettings {
     double speed = 1.0;      // tempo multiplier (0.25 .. 4)
-    double pitch = 1.0;      // resampling ratio (0.5 .. 2), changes key and speed
+    double transpose = 0.0;  // key shift in semitones (-12 .. +12), independent of speed
     double amp = 1.0;        // pre-gain (0 .. 4)
     double volume = 0.8;     // master volume (0 .. 1)
     double separation = 1.0; // stereo width (0 = mono, 1 = normal, 2 = wide)

@@ -96,6 +96,7 @@ void SpcPlayer::apply_emu_settings_locked() {
     spc_->disable_surround(!set_.surround);
     int tempo = (int)std::lround(set_.speed * Snes_Spc::tempo_unit);
     spc_->set_tempo(std::clamp(tempo, (int)Snes_Spc::tempo_unit / 4, (int)Snes_Spc::tempo_unit * 4));
+    spc_->dsp_ref().pitch_scale = (int)std::lround(65536.0 * std::exp2(set_.transpose / 12.0));
 }
 
 void SpcPlayer::play() {
@@ -146,7 +147,7 @@ void SpcPlayer::set_settings(const PlayerSettings& s) {
     std::lock_guard<std::mutex> lk(mu_);
     set_ = s;
     set_.speed = std::clamp(set_.speed, 0.25, 4.0);
-    set_.pitch = std::clamp(set_.pitch, 0.25, 4.0);
+    set_.transpose = std::clamp(set_.transpose, -24.0, 24.0);
     apply_emu_settings_locked();
 }
 
@@ -215,7 +216,7 @@ void SpcPlayer::render(int16_t* out, int frames, float* voice_out) {
         return;
     }
 
-    const double step = kSrcRate * set_.pitch / out_rate_; // source frames per output frame
+    const double step = (double)kSrcRate / out_rate_; // source frames per output frame
     const double ms_per_src = 1000.0 / kSrcRate * set_.speed;
     const int length = effective_length_locked();
     const int fade = effective_fade_locked();

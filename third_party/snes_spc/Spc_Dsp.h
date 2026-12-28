@@ -117,6 +117,10 @@ public:
 	short*   voice_tap = nullptr;
 	unsigned voice_tap_mask = 0;
 	unsigned voice_tap_pos = 0;
+	// Transpose (spcplay addition): every voice's pitch is multiplied by
+	// pitch_scale / 0x10000, like SNESAPU's pitch setting. Only the sample
+	// playback rate changes; timing (CPU, timers) is untouched.
+	int pitch_scale = 0x10000;
 private:
 	struct state_t
 	{

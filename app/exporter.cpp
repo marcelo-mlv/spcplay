@@ -76,7 +76,7 @@ bool Exporter::begin(std::vector<uint8_t> spc, const std::string& title, const P
     PlayerSnapshot snap = player_->snapshot(false);
     double song_ms = snap.length_ms + std::max(0, snap.fade_ms);
     if (song_ms <= 0) song_ms = 120000;
-    total_out_ = (int64_t)std::ceil(song_ms / 1000.0 * opt_.sample_rate / (s.speed * s.pitch));
+    total_out_ = (int64_t)std::ceil(song_ms / 1000.0 * opt_.sample_rate / s.speed);
 
     tracks_.clear();
     if (opt_.kind == ExportKind::Video || opt_.target == AudioTarget::Master) {

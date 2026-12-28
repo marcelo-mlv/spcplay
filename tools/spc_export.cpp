@@ -6,7 +6,7 @@
 //                  [--no-glow] [--no-labels] [--no-title]
 //   spcplay-export song.spc -o out --audio [--stems | --channel N]
 //                  [--format wav|flac|mp3|opus] [--rate 48000] [--mono]
-//   common: [--length SEC] [--fade SEC] [--speed X] [--pitch X] [--no-echo] [--mute 1,2,...]
+//   common: [--length SEC] [--fade SEC] [--speed X] [--transpose SEMITONES] [--no-echo] [--mute 1,2,...]
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +28,7 @@ int usage() {
             "usage: spcplay-export song.spc -o OUT [--audio [--stems|--channel N] [--format wav|flac|mp3|opus]\n"
             "       [--rate HZ] [--mono]] [--layout both|channels|master] [--size WxH] [--fps N] [--window MS]\n"
             "       [--gain X] [--no-normalize] [--no-trigger] [--stereo] [--line PX] [--no-glow] [--no-labels]\n"
-            "       [--no-title] [--length SEC] [--fade SEC] [--speed X] [--pitch X] [--no-echo] [--mute 1,2,..]\n");
+            "       [--no-title] [--length SEC] [--fade SEC] [--speed X] [--transpose SEMITONES] [--no-echo] [--mute 1,2,..]\n");
     return 2;
 }
 } // namespace
@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
         else if (a == "--length") o.length_ms = (int)(atof(next().c_str()) * 1000);
         else if (a == "--fade") o.fade_ms = (int)(atof(next().c_str()) * 1000);
         else if (a == "--speed") job.settings.speed = atof(next().c_str());
-        else if (a == "--pitch") job.settings.pitch = atof(next().c_str());
+        else if (a == "--transpose" || a == "--pitch") job.settings.transpose = atof(next().c_str());
         else if (a == "--no-echo") job.settings.echo = false;
         else if (a == "--mute") {
             std::string m = next();

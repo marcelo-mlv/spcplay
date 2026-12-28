@@ -20,7 +20,10 @@ Os dois alvos compartilham o mesmo código C++: o núcleo de emulação (SPC700 
   do SPC700 Player do Windows
 - Indicadores dos 8 canais do DSP (nível L/R, volume, instrumento, pitch, nota relativa, echo,
   noise) e mute / solo por canal
-- Velocidade (tempo), pitch, amplificação, volume, separação estéreo, liga/desliga echo
+- Velocidade (tempo) e tom (em semitons + cents) **independentes**: como no SPC700 Player original,
+  o tom é aplicado dentro do DSP (taxa de leitura das amostras), então mudar o tom não muda o
+  andamento e vice-versa. Atalhos `[` / `]`
+- Amplificação, volume, separação estéreo, liga/desliga echo
   e surround
 - **Osciloscópio em tempo real**: onda do master (mono ou estéreo L/R) e de cada um dos 8 canais,
   com trigger estabilizado por cruzamento de zero + correlação (no estilo do
@@ -46,7 +49,7 @@ Os dois alvos compartilham o mesmo código C++: o núcleo de emulação (SPC700 
   para editores de vídeo.
 - Stems por canal ignoram mutes e echo (são o canal "seco", com o volume e o pan dele); o master
   inclui echo e respeita os canais mutados.
-- Velocidade, pitch, amplificação e echo seguem as configurações atuais do player.
+- Velocidade, tom, amplificação e echo seguem as configurações atuais do player.
 - No Linux, FLAC/MP3/Opus/MP4 usam o `ffmpeg` (`sudo apt install ffmpeg`); WAV não precisa de nada.
   Na web tudo roda no navegador (WebCodecs para vídeo, [lamejs](https://github.com/zhuker/lamejs)
   para MP3); vários arquivos são baixados num `.zip`.
@@ -66,7 +69,7 @@ Para exportar em lote, sem interface:
 ```
 
 Outras opções: `--fps`, `--gain`, `--no-normalize`, `--no-trigger`, `--line`, `--no-glow`,
-`--no-labels`, `--no-title`, `--length SEG`, `--fade SEG`, `--speed`, `--pitch`, `--no-echo`,
+`--no-labels`, `--no-title`, `--length SEG`, `--fade SEG`, `--speed`, `--transpose SEMITONS`, `--no-echo`,
 `--mute 1,2`, `--format wav|flac|mp3|opus`, `--mono`.
 
 ## Compilar no Linux

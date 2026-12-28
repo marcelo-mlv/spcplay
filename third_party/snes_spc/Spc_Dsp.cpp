@@ -263,6 +263,12 @@ void Spc_Dsp::run( int clock_count )
 			int pitch = GET_LE16A( &VREG(v_regs,pitchl) ) & 0x3FFF;
 			if ( REG(pmon) & vbit )
 				pitch += ((pmon_input >> 5) * pitch) >> 10;
+			if ( pitch_scale != 0x10000 )
+			{
+				pitch = (int) (((long long) pitch * pitch_scale) >> 16);
+				if ( pitch > 0x3FFF ) // hardware can't step BRR faster than this
+					pitch = 0x3FFF;
+			}
 
 			// KON phases
 			if ( --kon_delay >= 0 )
