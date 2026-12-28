@@ -11,6 +11,10 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 
+extern ImFont* g_font_title;
+extern ImFont* g_font_h2;
+extern ImFont* g_font_small;
+
 App& app() {
     static App a;
     return a;
@@ -41,6 +45,16 @@ std::string fmt_time(double ms) {
 }
 
 void mark_dirty() { g_config_dirty = true; }
+
+// Middle-click on the widget just drawn resets it to its default value,
+// like in Ableton. Returns true when the value changed.
+template <class T> bool middle_reset(T* v, T def) {
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Middle) && *v != def) {
+        *v = def;
+        return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -198,7 +212,8 @@ void save_config() {
       << "\norder=" << (int)a.order << "\nhex=" << a.hex << "\nmute=" << a.player->mute_mask()
       << "\nscope_layout=" << (int)a.scope_layout << "\nscope_window=" << a.scope.window_ms
       << "\nscope_gain=" << a.scope.gain << "\nscope_norm=" << a.scope.normalize
-      << "\nscope_trig=" << a.scope.trigger << "\nscope_stereo=" << a.scope.stereo_master << "\n";
+      << "\nscope_trig=" << a.scope.trigger << "\nscope_stereo=" << a.scope.stereo_master
+      << "\npage=" << a.page << "\nstage=" << a.stage_view << "\n";
     platform::save_value("settings", o.str());
     platform::save_value("playlist", a.playlist.to_m3u());
 }
@@ -233,6 +248,8 @@ void load_config() {
         else if (k == "scope_norm") a.scope.normalize = v != 0;
         else if (k == "scope_trig") a.scope.trigger = v != 0;
         else if (k == "scope_stereo") a.scope.stereo_master = v != 0;
+        else if (k == "page") a.page = std::clamp((int)v, -1, 4);
+        else if (k == "stage") a.stage_view = std::clamp((int)v, 0, 1);
     }
     a.playlist = Playlist::from_m3u(platform::load_value("playlist"), "");
 }
@@ -308,180 +325,367 @@ void handle_shortcuts() {
 
 namespace {
 
-void meter(const char* id, float value, ImVec2 size, ImU32 col) {
-    ImDrawList* dl = ImGui::GetWindowDrawList();
+const ImU32 kAccent = IM_COL32(123, 107, 245, 255);
+const ImU32 kAccentSoft = IM_COL32(123, 107, 245, 60);
+const ImU32 kTextDim = IM_COL32(128, 128, 148, 255);
+const ImU32 kTextBright = IM_COL32(232, 232, 240, 255);
+
+ImU32 channel_color(int v, float alpha = 1.0f) {
+    unsigned c = kScopeColors[1 + v];
+    return IM_COL32((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, (int)(255 * alpha));
+}
+
+// ---- small widgets
+
+enum class Icon { Play, Pause, Stop, Prev, Next, Volume };
+
+void draw_icon(ImDrawList* dl, Icon ic, ImVec2 c, float r, ImU32 col) {
+    switch (ic) {
+    case Icon::Play:
+        dl->AddTriangleFilled(ImVec2(c.x - r * 0.42f, c.y - r * 0.62f), ImVec2(c.x - r * 0.42f, c.y + r * 0.62f),
+                              ImVec2(c.x + r * 0.62f, c.y), col);
+        break;
+    case Icon::Pause:
+        dl->AddRectFilled(ImVec2(c.x - r * 0.48f, c.y - r * 0.58f), ImVec2(c.x - r * 0.14f, c.y + r * 0.58f), col, 1.5f);
+        dl->AddRectFilled(ImVec2(c.x + r * 0.14f, c.y - r * 0.58f), ImVec2(c.x + r * 0.48f, c.y + r * 0.58f), col, 1.5f);
+        break;
+    case Icon::Stop:
+        dl->AddRectFilled(ImVec2(c.x - r * 0.45f, c.y - r * 0.45f), ImVec2(c.x + r * 0.45f, c.y + r * 0.45f), col, 2);
+        break;
+    case Icon::Prev:
+        dl->AddRectFilled(ImVec2(c.x - r * 0.55f, c.y - r * 0.5f), ImVec2(c.x - r * 0.38f, c.y + r * 0.5f), col, 1);
+        dl->AddTriangleFilled(ImVec2(c.x + r * 0.5f, c.y - r * 0.5f), ImVec2(c.x + r * 0.5f, c.y + r * 0.5f),
+                              ImVec2(c.x - r * 0.32f, c.y), col);
+        break;
+    case Icon::Next:
+        dl->AddRectFilled(ImVec2(c.x + r * 0.38f, c.y - r * 0.5f), ImVec2(c.x + r * 0.55f, c.y + r * 0.5f), col, 1);
+        dl->AddTriangleFilled(ImVec2(c.x - r * 0.5f, c.y - r * 0.5f), ImVec2(c.x - r * 0.5f, c.y + r * 0.5f),
+                              ImVec2(c.x + r * 0.32f, c.y), col);
+        break;
+    case Icon::Volume:
+        dl->AddRectFilled(ImVec2(c.x - r * 0.7f, c.y - r * 0.22f), ImVec2(c.x - r * 0.35f, c.y + r * 0.22f), col, 1);
+        dl->AddTriangleFilled(ImVec2(c.x - r * 0.45f, c.y), ImVec2(c.x + r * 0.05f, c.y - r * 0.6f),
+                              ImVec2(c.x + r * 0.05f, c.y + r * 0.6f), col);
+        dl->PathArcTo(c, r * 0.45f, -0.9f, 0.9f, 8);
+        dl->PathStroke(col, 0, 1.5f);
+        dl->PathArcTo(c, r * 0.75f, -0.9f, 0.9f, 10);
+        dl->PathStroke(col, 0, 1.5f);
+        break;
+    }
+}
+
+// Round icon button; `primary` draws a filled accent circle (main play button).
+bool icon_button(const char* id, Icon ic, float d, bool primary, const char* tip) {
     ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton(id, size);
-    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), IM_COL32(30, 30, 40, 255), 2);
-    float w = std::clamp(value, 0.0f, 1.0f) * size.x;
-    if (w > 0) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + size.y), col, 2);
-}
-
-void draw_header(const PlayerSnapshot& s) {
-    App& a = app();
-    ImGui::BeginChild("info", ImVec2(0, 112), ImGuiChildFlags_Borders);
-    if (!s.loaded) {
-        ImGui::TextDisabled("No file loaded");
-        ImGui::TextWrapped(platform::is_web()
-                               ? "Pick a song in the Library tab, or open / drop an .spc file from your computer."
-                               : "Open an .spc file (Ctrl+O) or drag & drop files / playlists onto the window.");
+    bool pressed = ImGui::InvisibleButton(id, ImVec2(d, d));
+    bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 c(p.x + d * 0.5f, p.y + d * 0.5f);
+    if (primary) {
+        dl->AddCircleFilled(c, d * 0.5f, act ? IM_COL32(150, 137, 255, 255) : hov ? IM_COL32(140, 126, 255, 255) : kAccent, 32);
+        draw_icon(dl, ic, c, d * 0.32f, IM_COL32(14, 14, 20, 255));
     } else {
-        const SpcTags& t = s.tags;
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.80f, 0.76f, 1.0f, 1));
-        ImGui::SetWindowFontScale(1.25f);
-        ImGui::TextUnformatted(t.title.empty() ? basename_of(s.filename).c_str() : t.title.c_str());
-        ImGui::SetWindowFontScale(1.0f);
-        ImGui::PopStyleColor();
-        auto row = [](const char* label, const std::string& v) {
-            ImGui::TextDisabled("%s", label);
-            ImGui::SameLine(80);
-            ImGui::TextUnformatted(v.empty() ? "-" : v.c_str());
-        };
-        if (ImGui::BeginTable("tags", 2)) {
-            ImGui::TableNextColumn(); row("Game", t.game);
-            ImGui::TableNextColumn(); row("Artist", t.artist);
-            ImGui::TableNextColumn(); row("Dumper", t.dumper);
-            ImGui::TableNextColumn(); row("Date", t.date);
-            ImGui::TableNextColumn(); row("Comment", t.comment);
-            ImGui::TableNextColumn(); row("File", basename_of(s.filename));
-            ImGui::EndTable();
-        }
+        if (hov) dl->AddCircleFilled(c, d * 0.5f, IM_COL32(255, 255, 255, act ? 34 : 18), 24);
+        draw_icon(dl, ic, c, d * 0.30f, hov ? kTextBright : IM_COL32(190, 190, 205, 255));
     }
-    ImGui::EndChild();
-    if (!a.status.empty()) {
-        ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), "%s", a.status.c_str());
-    }
+    if (tip) ImGui::SetItemTooltip("%s", tip);
+    return pressed;
 }
 
-void draw_transport(const PlayerSnapshot& s) {
+// Slim horizontal slider (seek / volume), drawn like a modern media player.
+// Returns true while the value changes.
+bool slim_slider(const char* id, float* v, float lo, float hi, float width, float height = 16) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton(id, ImVec2(width, height));
+    bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+    bool changed = false;
+    if (act && hi > lo) {
+        float t = std::clamp((ImGui::GetIO().MousePos.x - p.x) / width, 0.0f, 1.0f);
+        float nv = lo + t * (hi - lo);
+        if (nv != *v) { *v = nv; changed = true; }
+    }
+    float t = hi > lo ? std::clamp((*v - lo) / (hi - lo), 0.0f, 1.0f) : 0.0f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float cy = p.y + height * 0.5f, th = (hov || act) ? 3.0f : 2.0f;
+    dl->AddRectFilled(ImVec2(p.x, cy - th), ImVec2(p.x + width, cy + th), IM_COL32(255, 255, 255, 30), th);
+    dl->AddRectFilled(ImVec2(p.x, cy - th), ImVec2(p.x + width * t, cy + th), (hov || act) ? IM_COL32(150, 137, 255, 255) : kAccent, th);
+    if (hov || act) dl->AddCircleFilled(ImVec2(p.x + width * t, cy), 6.5f, kTextBright, 20);
+    return changed;
+}
+
+void small_caps(const char* text) {
+    ImGui::PushFont(g_font_small);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.45f, 0.53f, 1));
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
+// Segmented control (like a macOS / iOS toggle group).
+bool segmented(const char* id, int* v, const char* const* items, int n) {
+    bool changed = false;
+    ImGui::PushID(id);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2, 0));
+    for (int i = 0; i < n; ++i) {
+        if (i) ImGui::SameLine();
+        bool sel = *v == i;
+        ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImVec4(0.48f, 0.42f, 0.96f, 1) : ImVec4(0.13f, 0.13f, 0.17f, 1));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? ImVec4(0.55f, 0.50f, 1.0f, 1) : ImVec4(0.19f, 0.19f, 0.26f, 1));
+        ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.06f, 0.06f, 0.09f, 1) : ImVec4(0.75f, 0.75f, 0.82f, 1));
+        if (ImGui::Button(items[i])) { *v = i; changed = true; }
+        ImGui::PopStyleColor(3);
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    return changed;
+}
+
+// Text clipped with "..." to a maximum width, using the current font.
+void text_ellipsis(const std::string& t, float max_w, ImU32 col) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float h = ImGui::GetTextLineHeight();
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), p, ImVec2(p.x + max_w, p.y + h), p.x + max_w, p.x + max_w,
+                              t.c_str(), nullptr, nullptr);
+    ImGui::PopStyleColor();
+    ImGui::Dummy(ImVec2(max_w, h));
+}
+
+// ---- player bar (now playing + transport + seek)
+
+void draw_player_bar(const PlayerSnapshot& s) {
     App& a = app();
     SpcPlayer& p = *a.player;
-    ImVec2 bs(64, 0);
-    if (ImGui::Button("Open", bs)) platform::open_files_dialog(true);
-    ImGui::SameLine();
-    if (ImGui::Button("|<<", ImVec2(44, 0))) a.next(-1);
-    ImGui::SetItemTooltip("Previous (Shift+Up)");
-    ImGui::SameLine();
-    if (ImGui::Button(s.playing && !s.ended ? "Pause" : "Play", bs)) (s.playing && !s.ended) ? p.pause() : p.play();
-    ImGui::SetItemTooltip("Play / pause (Space, Ctrl+P)");
-    ImGui::SameLine();
-    if (ImGui::Button("Stop", bs)) p.stop();
-    ImGui::SameLine();
-    if (ImGui::Button(">>|", ImVec2(44, 0))) a.next(+1);
-    ImGui::SetItemTooltip("Next (Shift+Down)");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(130);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
+    ImGui::BeginChild("player", ImVec2(0, 126), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar);
+    ImGui::PopStyleVar();
+    const float full_w = ImGui::GetContentRegionAvail().x;
+    const float right_w = 230; // transport block
+    const float left_w = std::max(120.0f, full_w - right_w - 16);
+    ImVec2 top = ImGui::GetCursorScreenPos();
+
+    // -- now playing
+    ImGui::BeginGroup();
+    const SpcTags& t = s.tags;
+    ImGui::PushFont(g_font_title);
+    text_ellipsis(!s.loaded ? "No song loaded" : t.title.empty() ? basename_of(s.filename) : t.title, left_w,
+                  s.loaded ? kTextBright : kTextDim);
+    ImGui::PopFont();
+    if (s.loaded) {
+        std::string sub = t.game.empty() ? basename_of(s.filename) : t.game;
+        if (!t.artist.empty()) sub += "   \xc2\xb7   " + t.artist;
+        text_ellipsis(sub, left_w, IM_COL32(170, 162, 245, 255));
+        std::string meta;
+        auto add = [&](const char* k, const std::string& v) {
+            if (v.empty()) return;
+            if (!meta.empty()) meta += "    ";
+            meta += std::string(k) + " " + v;
+        };
+        add("Dumped by", t.dumper);
+        add("Date", t.date);
+        add("", t.comment);
+        ImGui::PushFont(g_font_small);
+        text_ellipsis(meta.empty() ? basename_of(s.filename) : meta, left_w, kTextDim);
+        ImGui::PopFont();
+    } else {
+        ImGui::PushFont(g_font_small);
+        text_ellipsis(platform::is_web() ? "Pick a song in the Library, or open / drop an .spc file"
+                                         : "Open an .spc file (Ctrl+O) or drop files onto the window",
+                      left_w, kTextDim);
+        ImGui::PopFont();
+    }
+    ImGui::EndGroup();
+
+    // -- transport (right)
+    ImGui::SetCursorScreenPos(ImVec2(top.x + full_w - right_w, top.y));
+    ImGui::BeginGroup();
+    const float bx = top.x + full_w - right_w;
+    bool playing = s.playing && !s.ended;
+    ImGui::SetCursorScreenPos(ImVec2(bx + 8, top.y + 6));
+    if (icon_button("##prev", Icon::Prev, 34, false, "Previous (Shift+Up)")) a.next(-1);
+    ImGui::SameLine(0, 10);
+    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, top.y));
+    if (icon_button("##play", playing ? Icon::Pause : Icon::Play, 46, true, "Play / pause (Space)"))
+        playing ? p.pause() : p.play();
+    ImGui::SameLine(0, 10);
+    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, top.y + 6));
+    if (icon_button("##next", Icon::Next, 34, false, "Next (Shift+Down)")) a.next(+1);
+    ImGui::SameLine(0, 6);
+    ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, top.y + 6));
+    if (icon_button("##stop", Icon::Stop, 34, false, "Stop (Ctrl+T)")) p.stop();
+    ImGui::SetCursorScreenPos(ImVec2(bx + 8, top.y + 52));
+    ImGui::SetNextItemWidth(right_w - 8);
     int order = (int)a.order;
     if (ImGui::Combo("##order", &order, kOrderNames, IM_ARRAYSIZE(kOrderNames))) {
         a.order = (PlayOrder)order;
         mark_dirty();
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("Vol");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(-1);
-    float vol = (float)a.settings.volume * 100;
-    if (ImGui::SliderFloat("##vol", &vol, 0, 100, "%.0f%%")) {
-        a.settings.volume = vol / 100;
-        a.apply_settings();
-    }
+    ImGui::SetItemTooltip("Play order");
+    ImGui::EndGroup();
 
-    // seek bar
+    // -- seek row
+    ImGui::SetCursorScreenPos(ImVec2(top.x, top.y + 84));
     double total = s.length_ms > 0 ? s.length_ms + s.fade_ms : std::max(s.position_ms + 1, 600000.0);
     float pos = g_seeking ? g_seek_value : (float)(s.position_ms / 1000.0);
-    std::string label = fmt_time(pos * 1000) + " / " + (s.length_ms > 0 ? fmt_time(total) : "--:--");
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##seek", &pos, 0, (float)(total / 1000.0), label.c_str())) {
-        g_seek_value = pos;
-    }
-    if (ImGui::IsItemActivated()) {
-        g_seeking = true;
-        g_seek_value = pos;
-    }
+    ImGui::PushFont(g_font_small);
+    const float tw = 40, vol_w = 96;
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.72f, 1));
+    ImGui::TextUnformatted(fmt_time(pos * 1000).c_str());
+    ImGui::PopStyleColor();
+    ImGui::SameLine(tw + 4);
+    float seek_w = full_w - (tw + 4) * 2 - vol_w - 60;
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 1);
+    if (slim_slider("##seek", &pos, 0, (float)(total / 1000.0), seek_w, 18)) g_seek_value = pos;
+    if (ImGui::IsItemActivated()) { g_seeking = true; g_seek_value = pos; }
     if (ImGui::IsItemDeactivated()) {
         g_seeking = false;
         if (s.loaded) p.seek(g_seek_value * 1000.0);
     }
-    // output level
-    for (int c = 0; c < 2; ++c) g_peak[c] = std::max(g_peak[c] * 0.90f, c ? s.peak_r : s.peak_l);
-    float w = ImGui::GetContentRegionAvail().x;
-    meter("##pl", g_peak[0], ImVec2(w, 4), IM_COL32(120, 200, 140, 255));
-    meter("##pr", g_peak[1], ImVec2(w, 4), IM_COL32(120, 200, 140, 255));
+    if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) {
+        ImVec2 r0 = ImGui::GetItemRectMin();
+        float tt = std::clamp((ImGui::GetIO().MousePos.x - r0.x) / seek_w, 0.0f, 1.0f);
+        ImGui::SetTooltip("%s", fmt_time(tt * total).c_str());
+    }
+    // stereo output meter under the seek bar
+    {
+        ImVec2 r0 = ImGui::GetItemRectMin(), r1 = ImGui::GetItemRectMax();
+        for (int c = 0; c < 2; ++c) g_peak[c] = std::max(g_peak[c] * 0.90f, c ? s.peak_r : s.peak_l);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        for (int c = 0; c < 2; ++c) {
+            float y = r1.y + 3 + c * 3;
+            dl->AddRectFilled(ImVec2(r0.x, y), ImVec2(r1.x, y + 2), IM_COL32(255, 255, 255, 12));
+            float w = std::clamp(g_peak[c], 0.0f, 1.0f) * (r1.x - r0.x);
+            dl->AddRectFilledMultiColor(ImVec2(r0.x, y), ImVec2(r0.x + w, y + 2), IM_COL32(80, 200, 140, 200),
+                                        IM_COL32(80 + (int)(170 * g_peak[c]), 200, 140 - (int)(60 * g_peak[c]), 220),
+                                        IM_COL32(80 + (int)(170 * g_peak[c]), 200, 140 - (int)(60 * g_peak[c]), 220),
+                                        IM_COL32(80, 200, 140, 200));
+        }
+    }
+    ImGui::SameLine(0, 8);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.72f, 1));
+    ImGui::TextUnformatted(s.length_ms > 0 ? fmt_time(total).c_str() : "--:--");
+    ImGui::PopStyleColor();
+    // volume
+    ImGui::SameLine(full_w - vol_w - 30);
+    {
+        ImVec2 ip = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(22, 18));
+        draw_icon(ImGui::GetWindowDrawList(), Icon::Volume, ImVec2(ip.x + 11, ip.y + 10), 9, IM_COL32(170, 170, 185, 255));
+    }
+    ImGui::SameLine(0, 6);
+    float vol = (float)a.settings.volume * 100;
+    if (slim_slider("##vol", &vol, 0, 100, vol_w, 18) | middle_reset(&vol, (float)(PlayerSettings{}.volume * 100))) {
+        a.settings.volume = vol / 100;
+        a.apply_settings();
+    }
+    ImGui::SetItemTooltip("Volume %.0f%% (Alt+Up/Down, middle-click to reset)", vol);
+    ImGui::PopFont();
+    ImGui::EndChild();
 }
 
-void draw_channels(const PlayerSnapshot& s) {
+// ---- mixer: one strip per DSP voice (replaces the old channel table)
+
+void draw_mixer(const PlayerSnapshot& s, ImVec2 size) {
     App& a = app();
     SpcPlayer& p = *a.player;
-    ImGuiTableFlags tf = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
-    if (!ImGui::BeginTable("voices", 7, tf)) return;
-    ImGui::TableSetupColumn("Ch", ImGuiTableColumnFlags_WidthFixed, 44);
-    ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthStretch);
-    ImGui::TableSetupColumn("Vol L/R", ImGuiTableColumnFlags_WidthFixed, 72);
-    ImGui::TableSetupColumn("Src", ImGuiTableColumnFlags_WidthFixed, 40);
-    ImGui::TableSetupColumn("Pitch", ImGuiTableColumnFlags_WidthFixed, 58);
-    ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 50);
-    ImGui::TableSetupColumn("FX", ImGuiTableColumnFlags_WidthFixed, 34);
-    ImGui::TableHeadersRow();
-    int mute = p.mute_mask();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float gap = 6, w = (size.x - gap * 7) / 8;
+    const int mute = p.mute_mask();
     for (int v = 0; v < 8; ++v) {
         const VoiceState& vs = s.voices[v];
-        ImGui::TableNextRow();
-        ImGui::PushID(v);
-        ImGui::TableNextColumn();
-        bool muted = mute >> v & 1;
+        const float x = p0.x + v * (w + gap), y = p0.y, x1 = x + w, y1 = p0.y + size.y;
+        const bool muted = mute >> v & 1;
+        const bool solo = mute == (0xFF & ~(1 << v));
+        const ImU32 col = channel_color(v, muted ? 0.35f : 1.0f);
         g_kon_flash[v] = vs.keyon && s.playing ? 1.0f : g_kon_flash[v] * 0.85f;
-        ImVec4 col = muted ? ImVec4(0.35f, 0.12f, 0.12f, 1)
-                           : ImVec4(0.18f + 0.4f * g_kon_flash[v], 0.17f + 0.3f * g_kon_flash[v], 0.30f + 0.5f * g_kon_flash[v], 1);
-        ImGui::PushStyleColor(ImGuiCol_Button, col);
-        char lbl[8];
-        snprintf(lbl, sizeof lbl, "%d", v + 1);
-        if (ImGui::Button(lbl, ImVec2(36, 0))) {
-            if (ImGui::GetIO().KeyCtrl) p.set_mute_mask(0xFF & ~(1 << v));
-            else p.set_mute_mask(mute ^ (1 << v));
-            mark_dirty();
-        }
-        ImGui::PopStyleColor();
-        ImGui::SetItemTooltip("Click: mute/unmute (F%d)\nCtrl+click: solo (Ctrl+F%d)", v + 1, v + 1);
 
-        ImGui::TableNextColumn();
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x1, y1), IM_COL32(20, 20, 28, 255), 8);
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x1, y + 4), col, 8, ImDrawFlags_RoundCornersTop);
+        char num[4];
+        snprintf(num, sizeof num, "%d", v + 1);
+        dl->AddText(g_font_h2, g_font_h2->FontSize, ImVec2(x + 10, y + 9), col, num);
+        // key-on LED
+        ImVec2 led(x1 - 14, y + 20);
+        dl->AddCircleFilled(led, 4.5f, IM_COL32(40, 40, 52, 255), 12);
+        if (g_kon_flash[v] > 0.05f) dl->AddCircleFilled(led, 4.5f, channel_color(v, g_kon_flash[v]), 12);
+
+        // mute / solo
+        ImGui::PushID(v);
+        const float bw = (w - 20 - 4) / 2;
+        ImGui::SetCursorScreenPos(ImVec2(x + 10, y + 36));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 2));
+        ImGui::PushStyleColor(ImGuiCol_Button, muted ? ImVec4(0.85f, 0.30f, 0.30f, 1) : ImVec4(0.15f, 0.15f, 0.20f, 1));
+        ImGui::PushStyleColor(ImGuiCol_Text, muted ? ImVec4(0.06f, 0.06f, 0.08f, 1) : ImVec4(0.75f, 0.75f, 0.82f, 1));
+        if (ImGui::Button("M", ImVec2(bw, 0))) { p.set_mute_mask(mute ^ (1 << v)); mark_dirty(); }
+        ImGui::PopStyleColor(2);
+        ImGui::SetItemTooltip("Mute channel %d (F%d)", v + 1, v + 1);
+        ImGui::SameLine(0, 4);
+        ImGui::PushStyleColor(ImGuiCol_Button, solo ? ImVec4(0.98f, 0.80f, 0.25f, 1) : ImVec4(0.15f, 0.15f, 0.20f, 1));
+        ImGui::PushStyleColor(ImGuiCol_Text, solo ? ImVec4(0.06f, 0.06f, 0.08f, 1) : ImVec4(0.75f, 0.75f, 0.82f, 1));
+        if (ImGui::Button("S", ImVec2(bw, 0))) { p.set_mute_mask(solo ? 0 : (0xFF & ~(1 << v))); mark_dirty(); }
+        ImGui::PopStyleColor(2);
+        ImGui::SetItemTooltip("Solo channel %d (Ctrl+F%d)", v + 1, v + 1);
+        ImGui::PopStyleVar();
+        ImGui::PopID();
+
+        // L/R level meters (envelope x voice volume)
+        const float info_h = 4 * 15 + 24;
+        const float my0 = y + 66, my1 = std::max(my0 + 12, y1 - info_h - 6);
         float env = vs.envx / 127.0f;
         float tl = s.playing && !muted ? env * std::abs(vs.vol_l) / 127.0f : 0;
         float tr = s.playing && !muted ? env * std::abs(vs.vol_r) / 127.0f : 0;
         g_level[v][0] = std::max(g_level[v][0] * 0.88f, tl);
         g_level[v][1] = std::max(g_level[v][1] * 0.88f, tr);
-        float w = ImGui::GetContentRegionAvail().x;
-        ImU32 c = vs.noise ? IM_COL32(220, 170, 90, 255) : IM_COL32(130, 115, 240, 255);
-        meter("##l", g_level[v][0], ImVec2(w, 8), c);
-        meter("##r", g_level[v][1], ImVec2(w, 8), c);
-
-        ImGui::TableNextColumn();
-        if (a.hex) ImGui::Text("%02X %02X", vs.vol_l & 0xFF, vs.vol_r & 0xFF);
-        else ImGui::Text("%d %d", vs.vol_l, vs.vol_r);
-        ImGui::TableNextColumn();
-        ImGui::Text(a.hex ? "%02X" : "%d", vs.srcn);
-        ImGui::TableNextColumn();
-        ImGui::Text(a.hex ? "%04X" : "%d", vs.pitch);
-        ImGui::TableNextColumn();
-        if (vs.pitch > 0) {
-            // semitones relative to the sample's native rate (pitch 0x1000)
-            double semis = 12.0 * std::log2(vs.pitch / 4096.0) + app().settings.transpose;
-            ImGui::Text("%+.1f", semis);
-        } else {
-            ImGui::TextDisabled("-");
+        const float mw = 9, mx = x + w * 0.5f - mw - 2;
+        for (int c = 0; c < 2; ++c) {
+            float bx = mx + c * (mw + 4);
+            dl->AddRectFilled(ImVec2(bx, my0), ImVec2(bx + mw, my1), IM_COL32(32, 32, 44, 255), 3);
+            float h = std::clamp(g_level[v][c], 0.0f, 1.0f) * (my1 - my0);
+            if (h > 1) {
+                ImU32 top = vs.noise ? IM_COL32(255, 190, 90, muted ? 90 : 255) : channel_color(v, muted ? 0.35f : 1.0f);
+                ImU32 bot = vs.noise ? IM_COL32(255, 190, 90, 70) : channel_color(v, 0.30f);
+                dl->AddRectFilledMultiColor(ImVec2(bx, my1 - h), ImVec2(bx + mw, my1), top, top, bot, bot);
+            }
         }
-        ImGui::TableNextColumn();
-        ImGui::TextColored(vs.echo ? ImVec4(0.5f, 0.8f, 1, 1) : ImVec4(0.3f, 0.3f, 0.35f, 1), "E");
-        ImGui::SameLine(0, 4);
-        ImGui::TextColored(vs.noise ? ImVec4(1, 0.7f, 0.35f, 1) : ImVec4(0.3f, 0.3f, 0.35f, 1), "N");
-        ImGui::PopID();
+        dl->AddText(g_font_small, g_font_small->FontSize, ImVec2(mx - 1, my1 + 2), kTextDim, "L");
+        dl->AddText(g_font_small, g_font_small->FontSize, ImVec2(mx + mw + 5, my1 + 2), kTextDim, "R");
+
+        // register details
+        char val[24];
+        float iy = y1 - info_h + 10;
+        auto row = [&](const char* k, const char* vtxt) {
+            dl->AddText(g_font_small, g_font_small->FontSize, ImVec2(x + 10, iy), kTextDim, k);
+            float tw = g_font_small->CalcTextSizeA(g_font_small->FontSize, FLT_MAX, 0, vtxt).x;
+            dl->AddText(g_font_small, g_font_small->FontSize, ImVec2(x1 - 10 - tw, iy), IM_COL32(210, 210, 222, 255), vtxt);
+            iy += 15;
+        };
+        snprintf(val, sizeof val, a.hex ? "%02X" : "%d", vs.srcn);
+        row("SRC", val);
+        snprintf(val, sizeof val, a.hex ? "%04X" : "%d", vs.pitch);
+        row("PITCH", val);
+        if (vs.pitch > 0) snprintf(val, sizeof val, "%+.1f", 12.0 * std::log2(vs.pitch / 4096.0) + a.settings.transpose);
+        else snprintf(val, sizeof val, "-");
+        row("KEY", val);
+        if (a.hex) snprintf(val, sizeof val, "%02X %02X", vs.vol_l & 0xFF, vs.vol_r & 0xFF);
+        else snprintf(val, sizeof val, "%d %d", vs.vol_l, vs.vol_r);
+        row("VOL", val);
+        // echo / noise chips
+        auto chip = [&](float cx, const char* label, bool on, ImU32 on_col) {
+            float tw = g_font_small->CalcTextSizeA(g_font_small->FontSize, FLT_MAX, 0, label).x;
+            ImVec2 c0(cx, iy + 2), c1(cx + tw + 10, iy + 18);
+            dl->AddRectFilled(c0, c1, on ? on_col : IM_COL32(32, 32, 44, 255), 4);
+            dl->AddText(g_font_small, g_font_small->FontSize, ImVec2(c0.x + 5, c0.y + 1),
+                        on ? IM_COL32(14, 14, 20, 255) : IM_COL32(90, 90, 105, 255), label);
+            return c1.x;
+        };
+        float cx = chip(x + 10, "ECHO", vs.echo, IM_COL32(110, 200, 255, 255));
+        chip(cx + 4, "NOISE", vs.noise, IM_COL32(255, 180, 90, 255));
     }
-    ImGui::EndTable();
-    if (ImGui::SmallButton("All on (Ctrl+F9)")) { p.set_mute_mask(0); mark_dirty(); }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Invert (F9)")) { p.set_mute_mask(mute ^ 0xFF); mark_dirty(); }
-    ImGui::SameLine();
-    ImGui::TextDisabled("  Main %d/%d  Echo %d/%d  FB %d  Delay %dms", s.main_vol_l, s.main_vol_r,
-                        s.echo_vol_l, s.echo_vol_r, s.echo_feedback, s.echo_delay);
+    ImGui::SetCursorScreenPos(p0);
+    ImGui::Dummy(size);
 }
 
 void draw_settings() {
@@ -490,12 +694,16 @@ void draw_settings() {
     bool changed = false;
     float speed = (float)st.speed * 100, amp = (float)st.amp * 100,
           sep = (float)st.separation * 100;
+    ImGui::SeparatorText("Sound");
     auto slider = [&](const char* label, float* v, float lo, float hi, const char* fmt, float def) {
         ImGui::PushID(label);
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(label);
         ImGui::SameLine(130);
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 70);
         bool c = ImGui::SliderFloat("##s", v, lo, hi, fmt);
+        c |= middle_reset(v, def);
+        if (ImGui::IsItemHovered() && !ImGui::IsItemActive()) ImGui::SetTooltip("Middle-click to reset");
         ImGui::SameLine();
         if (ImGui::Button("Reset", ImVec2(-1, 0))) { *v = def; c = true; }
         ImGui::PopID();
@@ -506,6 +714,7 @@ void draw_settings() {
         // Key in whole semitones (+ optional cents), applied inside the DSP like
         // the original player: the sample playback rate changes, timing does not.
         ImGui::PushID("transpose");
+        ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted("Key (transpose)");
         ImGui::SameLine(130);
         int semis = (int)std::lround(st.transpose);
@@ -513,11 +722,13 @@ void draw_settings() {
         const float w = ImGui::GetContentRegionAvail().x - 70;
         ImGui::SetNextItemWidth(w * 0.62f);
         bool c = ImGui::SliderInt("##semi", &semis, -12, 12, semis == 0 ? "0 semitones" : "%+d semitones");
+        c |= middle_reset(&semis, 0);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Shifts the key without changing speed ([ / ] keys). Right-click a slider to type a value.");
+            ImGui::SetTooltip("Shifts the key without changing speed ([ / ] keys). Middle-click to reset.");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 70);
         c |= ImGui::SliderInt("##cents", &cents, -50, 50, cents == 0 ? "0 cents" : "%+d cents");
+        c |= middle_reset(&cents, 0);
         ImGui::SameLine();
         if (ImGui::Button("Reset", ImVec2(-1, 0))) { semis = 0; cents = 0; c = true; }
         if (c) { st.transpose = semis + cents / 100.0; changed = true; }
@@ -531,6 +742,7 @@ void draw_settings() {
     changed |= ImGui::Checkbox("Echo", &st.echo);
     ImGui::SameLine(130);
     changed |= ImGui::Checkbox("Surround (phase inversion)", &st.surround);
+    ImGui::SeparatorText("Playback");
     bool endless = st.length_mode == LengthMode::Endless;
     if (ImGui::Checkbox("Endless", &endless)) {
         st.length_mode = endless ? LengthMode::Endless : LengthMode::Tag;
@@ -539,16 +751,18 @@ void draw_settings() {
     ImGui::SameLine(130);
     changed |= ImGui::Checkbox("Skip after 3 s of silence", &st.silence_detect);
     float deflen = st.default_length_ms / 1000.0f, deffade = st.default_fade_ms / 1000.0f;
+    ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Default length");
     ImGui::SameLine(130);
     ImGui::SetNextItemWidth(160);
-    if (ImGui::SliderFloat("##deflen", &deflen, 10, 600, "%.0f s")) { st.default_length_ms = (int)(deflen * 1000); changed = true; }
+    if (ImGui::SliderFloat("##deflen", &deflen, 10, 600, "%.0f s") | middle_reset(&deflen, PlayerSettings{}.default_length_ms / 1000.0f)) { st.default_length_ms = (int)(deflen * 1000); changed = true; }
     ImGui::SameLine();
     ImGui::TextUnformatted("fade");
     ImGui::SameLine();
     ImGui::SetNextItemWidth(120);
-    if (ImGui::SliderFloat("##deffade", &deffade, 0, 30, "%.0f s")) { st.default_fade_ms = (int)(deffade * 1000); changed = true; }
+    if (ImGui::SliderFloat("##deffade", &deffade, 0, 30, "%.0f s") | middle_reset(&deffade, PlayerSettings{}.default_fade_ms / 1000.0f)) { st.default_fade_ms = (int)(deffade * 1000); changed = true; }
     ImGui::TextDisabled("(used when the SPC has no ID666 length)");
+    ImGui::SeparatorText("Display");
     if (ImGui::Checkbox("Hex numbers (F12)", &a.hex)) mark_dirty();
     if (changed) a.apply_settings();
 }
@@ -708,33 +922,42 @@ void draw_wave(ImDrawList* dl, const std::vector<float>& w, ImVec2 p0, ImVec2 si
     dl->AddPolyline(pts.data(), n, col, ImDrawFlags_None, thick);
 }
 
-void draw_scope(const PlayerSnapshot& s, float height) {
+void draw_scope_controls() {
     App& a = app();
-    SpcPlayer& p = *a.player;
-    ImGuiIO& io = ImGui::GetIO();
-
-    // controls
     const char* layouts[] = {"Master", "Channels", "Channels + master"};
     int lay = (int)a.scope_layout;
     ImGui::SetNextItemWidth(150);
     if (ImGui::Combo("##layout", &lay, layouts, 3)) { a.scope_layout = (ScopeLayout)lay; mark_dirty(); }
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(120);
-    if (ImGui::SliderFloat("##win", &a.scope.window_ms, 5, 200, "Window %.0f ms")) mark_dirty();
+    ImGui::SetNextItemWidth(118);
+    if (ImGui::SliderFloat("##win", &a.scope.window_ms, 5, 200, "Window %.0f ms") | middle_reset(&a.scope.window_ms, ScopeStyle{}.window_ms)) mark_dirty();
+    ImGui::SetItemTooltip("Visible time span (middle-click to reset)");
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(110);
-    if (ImGui::SliderFloat("##gain", &a.scope.gain, 0.25f, 8, "Gain %.2fx", ImGuiSliderFlags_Logarithmic)) mark_dirty();
+    ImGui::SetNextItemWidth(104);
+    if (ImGui::SliderFloat("##gain", &a.scope.gain, 0.25f, 8, "Gain %.2fx", ImGuiSliderFlags_Logarithmic) | middle_reset(&a.scope.gain, ScopeStyle{}.gain)) mark_dirty();
+    ImGui::SetItemTooltip("Vertical zoom (middle-click to reset)");
     ImGui::SameLine();
-    if (ImGui::Checkbox("Normalize", &a.scope.normalize)) mark_dirty();
-    ImGui::SetItemTooltip("Auto-scale each channel to its recent peak");
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Trigger", &a.scope.trigger)) mark_dirty();
-    ImGui::SetItemTooltip("Stabilize periodic waves (zero-crossing + correlation, like corrscope)");
-    ImGui::SameLine();
-    if (ImGui::Checkbox("Stereo", &a.scope.stereo_master)) mark_dirty();
-    ImGui::SetItemTooltip("Show master left (blue) and right (pink) separately");
-    ImGui::SameLine();
-    if (ImGui::Button(a.scope_big ? "Exit big view (V)" : "Big view (V)")) a.scope_big = !a.scope_big;
+    if (ImGui::Button("Options")) ImGui::OpenPopup("scope_opts");
+    if (ImGui::BeginPopup("scope_opts")) {
+        if (ImGui::Checkbox("Normalize", &a.scope.normalize)) mark_dirty();
+        ImGui::SameLine(); ImGui::TextDisabled("auto-scale each channel to its recent peak");
+        if (ImGui::Checkbox("Trigger", &a.scope.trigger)) mark_dirty();
+        ImGui::SameLine(); ImGui::TextDisabled("stabilize waves (zero crossing + correlation)");
+        if (ImGui::Checkbox("Stereo master", &a.scope.stereo_master)) mark_dirty();
+        ImGui::SameLine(); ImGui::TextDisabled("left (blue) and right (pink) separately");
+        ImGui::EndPopup();
+    }
+}
+
+float scope_controls_width() {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    return 150 + 118 + 104 + ImGui::CalcTextSize("Options").x + st.FramePadding.x * 2 + st.ItemSpacing.x * 3;
+}
+
+void draw_scope(const PlayerSnapshot& s, float height) {
+    App& a = app();
+    SpcPlayer& p = *a.player;
+    ImGuiIO& io = ImGui::GetIO();
 
     // data
     int rate = audio_rate();
@@ -750,14 +973,14 @@ void draw_scope(const PlayerSnapshot& s, float height) {
     bool clicked = ImGui::IsItemClicked();
     ImVec2 mouse = io.MousePos;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p0, ImVec2(p0.x + size.x, p0.y + size.y), IM_COL32(10, 10, 16, 255));
+    dl->AddRectFilled(p0, ImVec2(p0.x + size.x, p0.y + size.y), IM_COL32(9, 9, 13, 255), 8);
     int cols = size.x < 520 ? 2 : 4;
     auto cells = scope_layout(a.scope_layout, p0.x, p0.y, size.x, size.y, cols);
     int mute = p.mute_mask();
     float thick = size.y > 400 ? 2.0f : 1.5f;
     for (const ScopeCell& c : cells) {
         ImVec2 cp(c.x + 2, c.y + 2), cs(c.w - 4, c.h - 4);
-        dl->AddRect(cp, ImVec2(cp.x + cs.x, cp.y + cs.y), IM_COL32(40, 38, 60, 255), 3);
+        dl->AddRect(cp, ImVec2(cp.x + cs.x, cp.y + cs.y), IM_COL32(255, 255, 255, 16), 6);
         dl->AddLine(ImVec2(cp.x, cp.y + cs.y * 0.5f), ImVec2(cp.x + cs.x, cp.y + cs.y * 0.5f), IM_COL32(32, 30, 48, 255));
         dl->PushClipRect(cp, ImVec2(cp.x + cs.x, cp.y + cs.y), true);
         char label[48];
@@ -865,10 +1088,10 @@ void draw_export(const PlayerSnapshot& s) {
     if (custom) {
         float len = o.length_ms / 1000.0f, fade = std::max(0, o.fade_ms) / 1000.0f;
         ImGui::SetNextItemWidth(160);
-        if (ImGui::SliderFloat("##len", &len, 1, 900, "%.0f s")) o.length_ms = (int)(len * 1000);
+        if (ImGui::SliderFloat("##len", &len, 1, 900, "%.0f s") | middle_reset(&len, (s.length_ms > 0 ? s.length_ms : 120000) / 1000.0f)) o.length_ms = (int)(len * 1000);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120);
-        if (ImGui::SliderFloat("fade##f", &fade, 0, 30, "%.0f s")) o.fade_ms = (int)(fade * 1000);
+        if (ImGui::SliderFloat("fade##f", &fade, 0, 30, "%.0f s") | middle_reset(&fade, (s.fade_ms >= 0 ? s.fade_ms : 5000) / 1000.0f)) o.fade_ms = (int)(fade * 1000);
     } else {
         ImGui::TextDisabled("song length: %s + %s fade", fmt_time(s.length_ms).c_str(), fmt_time(s.fade_ms).c_str());
     }
@@ -897,6 +1120,7 @@ void draw_export(const PlayerSnapshot& s) {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(120);
     ImGui::SliderFloat("Line", &o.line_width, 1, 8, "%.1f px");
+    middle_reset(&o.line_width, ExportOptions{}.line_width);
     ImGui::Checkbox("Glow", &o.glow);
     ImGui::SameLine();
     ImGui::Checkbox("Labels", &o.labels);
@@ -945,6 +1169,7 @@ void draw_export(const PlayerSnapshot& s) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(110);
         ImGui::SliderInt("##kbps", &o.mp3_kbps, 128, 320, "%d kbps");
+        middle_reset(&o.mp3_kbps, ExportOptions{}.mp3_kbps);
     }
     if (o.target != AudioTarget::Master) ImGui::Checkbox("Stereo stems (keep each channel's panning)", &o.stems_stereo);
     if (ImGui::Button("Export audio", ImVec2(160, 0))) start_export(s, ExportKind::Audio);
@@ -952,6 +1177,190 @@ void draw_export(const PlayerSnapshot& s) {
                             : "All channels: pick a folder; files are named \"<song> - ch1.wav\" etc.");
     ImGui::TextDisabled("Stems ignore mutes and echo; the master mix includes echo and respects mutes.");
     ImGui::EndChild();
+}
+
+enum Page { kLibrary, kPlaylist, kExport, kSettings, kKeys, kPageCount };
+
+void draw_keys() {
+    static const char* const keys[][2] = {
+        {"Space / Ctrl+P", "Play / pause"},
+        {"Ctrl+T / Ctrl+V", "Stop"},
+        {"Ctrl+R", "Restart track"},
+        {"Ctrl+Z / Ctrl+B", "Previous / next"},
+        {"Shift+Up / Down", "Previous / next"},
+        {"Shift+Left / Right", "Seek -5 s / +5 s"},
+        {"Ctrl+Left / Right", "Speed -5% / +5%"},
+        {"[ / ]", "Key -1 / +1 semitone"},
+        {"Middle-click", "Reset a slider to its default"},
+        {"Alt+Up / Down", "Volume"},
+        {"Up / Down, Enter", "Select / play in playlist"},
+        {"Ctrl+Up / Down", "Move playlist item"},
+        {"Ctrl/Shift+Enter", "Random track"},
+        {"Ctrl+O, Insert", "Open / add files"},
+        {"Ctrl+S", "Save playlist"},
+        {"Delete, Ctrl+Del", "Remove / clear playlist"},
+        {"F1..F8", "Mute channel"},
+        {"Ctrl+F1..F8", "Solo channel"},
+        {"F9 / Ctrl+F9", "Invert mutes / unmute all"},
+        {"F12", "Decimal / hex numbers"},
+        {"V", "Big oscilloscope view"},
+        {"Keypad 0/5/2/8/4/6", "Stop/play/next/prev/seek"},
+        {"Keypad - / +", "Volume"},
+    };
+    ImGui::BeginChild("keys");
+    if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed, 190);
+        ImGui::TableSetupColumn("action", ImGuiTableColumnFlags_WidthStretch);
+        for (auto& k : keys) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextColored(ImVec4(0.72f, 0.68f, 1.0f, 1), "%s", k[0]);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(k[1]);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+}
+
+// Sidebar entry: accent bar + tinted background when selected, optional badge.
+bool nav_item(const char* label, bool selected, const char* badge = nullptr) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, h = 32;
+    bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
+    bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (selected) {
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), kAccentSoft, 7);
+        dl->AddRectFilled(ImVec2(p.x, p.y + 7), ImVec2(p.x + 3, p.y + h - 7), kAccent, 2);
+    } else if (hov) {
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 12), 7);
+    }
+    float ty = p.y + (h - ImGui::GetTextLineHeight()) * 0.5f;
+    dl->AddText(ImVec2(p.x + 14, ty), selected ? kTextBright : hov ? IM_COL32(215, 215, 228, 255) : IM_COL32(170, 170, 185, 255), label);
+    if (badge && *badge) {
+        ImVec2 ts = g_font_small->CalcTextSizeA(g_font_small->FontSize, FLT_MAX, 0, badge);
+        ImVec2 b1(p.x + w - 8, p.y + h * 0.5f + 9), b0(b1.x - ts.x - 12, p.y + h * 0.5f - 9);
+        dl->AddRectFilled(b0, b1, selected ? kAccent : IM_COL32(255, 255, 255, 20), 9);
+        dl->AddText(g_font_small, g_font_small->FontSize, ImVec2(b0.x + 6, b0.y + (18 - ts.y) * 0.5f),
+                    selected ? IM_COL32(14, 14, 20, 255) : IM_COL32(190, 190, 205, 255), badge);
+    }
+    return pressed;
+}
+
+void draw_sidebar(int& page) {
+    App& a = app();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.48f, 0.42f, 0.96f, 1));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.56f, 0.51f, 1.0f, 1));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.06f, 0.09f, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 7));
+    if (ImGui::Button("+  Open files", ImVec2(-1, 0))) platform::open_files_dialog(true);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(3);
+    ImGui::SetItemTooltip("Open .spc files or playlists (Ctrl+O)");
+    ImGui::Dummy(ImVec2(0, 4));
+
+    char buf[32];
+    small_caps("BROWSE");
+    if (platform::is_web()) {
+        int n = 0;
+        for (auto& g : a.library) n += (int)g.tracks.size();
+        snprintf(buf, sizeof buf, "%d", n);
+        if (nav_item("Library", page == kLibrary, a.library_loaded ? buf : nullptr)) page = kLibrary;
+    }
+    snprintf(buf, sizeof buf, "%d", a.playlist.size());
+    if (nav_item("Playlist", page == kPlaylist, buf)) page = kPlaylist;
+    ImGui::Dummy(ImVec2(0, 4));
+    small_caps("CREATE");
+    ExportStatus es = platform::export_status();
+    snprintf(buf, sizeof buf, "%.0f%%", es.progress * 100);
+    if (nav_item("Export", page == kExport, es.running ? buf : nullptr)) page = kExport;
+
+    // preferences pinned to the bottom, apart from the content pages
+    float rest = ImGui::GetContentRegionAvail().y - (32 * 2 + ImGui::GetStyle().ItemSpacing.y * 2 + 10);
+    if (rest > 0) ImGui::Dummy(ImVec2(0, rest));
+    else ImGui::Dummy(ImVec2(0, 4)); // short window: the sidebar scrolls instead
+    ImGui::Separator();
+    if (nav_item("Settings", page == kSettings)) page = kSettings;
+    if (nav_item("Shortcuts", page == kKeys)) page = kKeys;
+}
+
+void draw_page(const PlayerSnapshot& s, int page) {
+    static const char* const titles[kPageCount][2] = {
+        {"Library", "SPC sets bundled with the site. Click a song to play it."},
+        {"Playlist", "Double-click to play, drag to reorder."},
+        {"Export", "Render oscilloscope videos and per-channel audio."},
+        {"Settings", "Sound, playback and display preferences."},
+        {"Shortcuts", "Keyboard and mouse shortcuts."},
+    };
+    ImGui::PushFont(g_font_h2);
+    ImGui::TextUnformatted(titles[page][0]);
+    ImGui::PopFont();
+    ImGui::SameLine();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4);
+    ImGui::TextDisabled("%s", titles[page][1]);
+    ImGui::Dummy(ImVec2(0, 2));
+    switch (page) {
+    case kLibrary: draw_library(); break;
+    case kPlaylist: draw_playlist(); break;
+    case kExport: draw_export(s); break;
+    case kSettings: draw_settings(); break;
+    default: draw_keys(); break;
+    }
+}
+
+// Oscilloscope / mixer card.
+void draw_stage(const PlayerSnapshot& s, float height) {
+    App& a = app();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
+    ImGui::BeginChild("stage", ImVec2(0, height), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    const char* views[] = {"Oscilloscope", "Mixer"};
+    if (segmented("view", &a.stage_view, views, 2)) mark_dirty();
+    ImGui::SameLine();
+    const char* big = a.scope_big ? "Exit big view" : "Big view";
+    const ImGuiStyle& st = ImGui::GetStyle();
+    float big_w = ImGui::CalcTextSize(big).x + st.FramePadding.x * 2;
+    float right_w = big_w + (a.stage_view == 0 ? scope_controls_width() + st.ItemSpacing.x : 0);
+    float avail = ImGui::GetContentRegionAvail().x;
+    if (a.stage_view == 1) {
+        SpcPlayer& p = *a.player;
+        int mute = p.mute_mask();
+        if (ImGui::Button("Unmute all")) { p.set_mute_mask(0); mark_dirty(); }
+        ImGui::SetItemTooltip("Ctrl+F9");
+        ImGui::SameLine();
+        if (ImGui::Button("Invert")) { p.set_mute_mask(mute ^ 0xFF); mark_dirty(); }
+        ImGui::SetItemTooltip("F9");
+        ImGui::SameLine();
+        avail = ImGui::GetContentRegionAvail().x;
+    }
+    if (avail > right_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - right_w);
+    else ImGui::NewLine();
+    if (a.stage_view == 0) { draw_scope_controls(); ImGui::SameLine(); }
+    if (ImGui::Button(big)) a.scope_big = !a.scope_big;
+    ImGui::SetItemTooltip("Fill the window with the oscilloscope (V)");
+    ImGui::Dummy(ImVec2(0, 1));
+    if (a.stage_view == 0) draw_scope(s, 0);
+    else draw_mixer(s, ImGui::GetContentRegionAvail());
+    ImGui::EndChild();
+}
+
+void draw_status_bar(const PlayerSnapshot& s) {
+    App& a = app();
+    ImGui::PushFont(g_font_small);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 1);
+    if (!a.status.empty()) ImGui::TextColored(ImVec4(1, 0.72f, 0.42f, 1), "%s", a.status.c_str());
+    else ImGui::TextDisabled("%s", !s.loaded ? "Ready" : s.ended ? "Finished" : s.playing ? "Playing" : "Paused");
+    if (s.loaded) {
+        char info[128];
+        snprintf(info, sizeof info, "Main vol %d / %d     Echo %d / %d     Feedback %d     Delay %d ms     32 kHz S-DSP",
+                 s.main_vol_l, s.main_vol_r, s.echo_vol_l, s.echo_vol_r, s.echo_feedback, s.echo_delay);
+        float w = ImGui::CalcTextSize(info).x;
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 20, ImGui::GetWindowContentRegionMax().x - w));
+        ImGui::TextDisabled("%s", info);
+    }
+    ImGui::PopFont();
 }
 
 } // namespace
@@ -965,62 +1374,34 @@ void draw_ui() {
     ImGui::Begin("SNES SPC700 Player", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings);
+    const float status_h = 18;
+    draw_player_bar(s);
     if (a.scope_big) {
-        draw_transport(s);
-        draw_scope(s, 0);
+        draw_stage(s, ImGui::GetContentRegionAvail().y - status_h - ImGui::GetStyle().ItemSpacing.y);
+        draw_status_bar(s);
         ImGui::End();
         return;
     }
-    draw_header(s);
-    draw_transport(s);
-    if (ImGui::CollapsingHeader("Oscilloscope", ImGuiTreeNodeFlags_DefaultOpen)) draw_scope(s, 220);
-    if (ImGui::CollapsingHeader("Channels")) draw_channels(s);
-    if (ImGui::BeginTabBar("tabs")) {
-        if (platform::is_web() && ImGui::BeginTabItem("Library")) {
-            draw_library();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Playlist")) {
-            draw_playlist();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Export")) {
-            draw_export(s);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Settings")) {
-            draw_settings();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("Keys")) {
-            ImGui::BeginChild("keys");
-            ImGui::TextUnformatted(
-                "Space / Ctrl+P      Play / pause\n"
-                "Ctrl+T / Ctrl+V     Stop\n"
-                "Ctrl+R              Restart track\n"
-                "Ctrl+Z / Ctrl+B     Previous / next\n"
-                "Shift+Up / Down     Previous / next\n"
-                "Shift+Left / Right  Seek -5 s / +5 s\n"
-                "Ctrl+Left / Right   Speed -5% / +5%\n"
-                "[ / ]               Key -1 / +1 semitone\n"
-                "Alt+Up / Down       Volume\n"
-                "Up / Down, Enter    Select / play in playlist\n"
-                "Ctrl+Up / Down      Move playlist item\n"
-                "Ctrl/Shift+Enter    Random track\n"
-                "Ctrl+O, Insert      Open / add files\n"
-                "Ctrl+S              Save playlist\n"
-                "Delete, Ctrl+Del    Remove / clear playlist\n"
-                "F1..F8              Mute channel\n"
-                "Ctrl+F1..F8         Solo channel\n"
-                "F9 / Ctrl+F9        Invert mutes / unmute all\n"
-                "F12                 Decimal / hex numbers\n"
-                "V                   Big oscilloscope view\n"
-                "Keypad 0/5/2/8/4/6  Stop/play/next/prev/seek\n"
-                "Keypad - / +        Volume");
-            ImGui::EndChild();
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
-    }
+    float avail_h = ImGui::GetContentRegionAvail().y;
+    float stage_h = std::clamp(avail_h * 0.44f, std::min(170.0f, avail_h * 0.36f), 330.0f);
+    draw_stage(s, stage_h);
+
+    if (a.page < 0 || a.page >= kPageCount || (a.page == kLibrary && !platform::is_web()))
+        a.page = platform::is_web() ? kLibrary : kPlaylist;
+    int page = a.page;
+    float bottom_h = ImGui::GetContentRegionAvail().y - status_h - ImGui::GetStyle().ItemSpacing.y;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 12));
+    ImGui::BeginChild("nav", ImVec2(176, bottom_h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    draw_sidebar(page);
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (page != a.page) { a.page = page; mark_dirty(); }
+    ImGui::SameLine();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 12));
+    ImGui::BeginChild("page", ImVec2(0, bottom_h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    draw_page(s, a.page);
+    ImGui::EndChild();
+    draw_status_bar(s);
     ImGui::End();
 }

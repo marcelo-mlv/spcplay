@@ -43,6 +43,8 @@ struct App {
     ScopeStyle scope;
     ScopeLayout scope_layout = ScopeLayout::ChannelsAndMaster;
     bool scope_big = false; // scope fills the window
+    int page = -1;          // sidebar page (Page enum in ui.cpp); -1 = default
+    int stage_view = 0;     // 0 = oscilloscope, 1 = mixer
 
     ExportOptions export_opt;
 

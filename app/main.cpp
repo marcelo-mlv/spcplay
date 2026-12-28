@@ -62,8 +62,14 @@ int g_rate = 48000;
 void audio_cb(void*, Uint8* stream, int len) {
     SpcPlayer& p = *app().player;
     p.render((int16_t*)stream, len / 4);
-    g_cb_written = p.scope_written();
-    g_cb_ticks = SDL_GetPerformanceCounter();
+    // Only restart the clock when new scope samples arrived. While paused the
+    // callback keeps running (writing silence); restarting the clock then would
+    // make the oscilloscope jump back and forth inside the last buffer.
+    uint64_t written = p.scope_written();
+    if (written != g_cb_written || !g_cb_ticks) {
+        g_cb_written = written;
+        g_cb_ticks = SDL_GetPerformanceCounter();
+    }
 }
 
 void frame() {
@@ -100,46 +106,73 @@ void frame() {
     handle_shortcuts();
     draw_ui();
     ImGui::Render();
-    SDL_SetRenderDrawColor(g_renderer, 18, 18, 24, 255);
+    SDL_SetRenderDrawColor(g_renderer, 14, 14, 18, 255);
     SDL_RenderClear(g_renderer);
     ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), g_renderer);
     SDL_RenderPresent(g_renderer);
 }
 
 void apply_style() {
+    // Dark "studio" theme: flat cards on a near-black background, one accent.
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark(&s);
+    s.WindowPadding = ImVec2(12, 12);
+    s.FramePadding = ImVec2(10, 5);
+    s.ItemSpacing = ImVec2(8, 7);
+    s.ItemInnerSpacing = ImVec2(6, 4);
     s.WindowRounding = 0;
-    s.FrameRounding = 4;
-    s.GrabRounding = 4;
-    s.TabRounding = 4;
-    s.FramePadding = ImVec2(8, 4);
-    s.ItemSpacing = ImVec2(8, 6);
+    s.ChildRounding = 10;
+    s.FrameRounding = 6;
+    s.PopupRounding = 8;
+    s.GrabRounding = 6;
+    s.TabRounding = 6;
+    s.ScrollbarRounding = 8;
+    s.ScrollbarSize = 10;
+    s.GrabMinSize = 10;
+    s.ChildBorderSize = 1;
+    s.FrameBorderSize = 0;
+    s.SeparatorTextBorderSize = 1;
+    s.SeparatorTextPadding = ImVec2(0, 4);
     ImVec4* c = s.Colors;
-    ImVec4 accent(0.42f, 0.36f, 0.85f, 1.0f); // SNES purple
-    c[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.07f, 0.09f, 1);
-    c[ImGuiCol_ChildBg] = ImVec4(0.09f, 0.09f, 0.12f, 1);
-    c[ImGuiCol_FrameBg] = ImVec4(0.14f, 0.14f, 0.18f, 1);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.19f, 0.27f, 1);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.25f, 0.23f, 0.36f, 1);
-    c[ImGuiCol_Button] = ImVec4(0.18f, 0.17f, 0.26f, 1);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.30f, 0.27f, 0.50f, 1);
+    const ImVec4 accent(0.48f, 0.42f, 0.96f, 1.0f); // SNES purple
+    c[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.94f, 1);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.50f, 0.58f, 1);
+    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.055f, 0.07f, 1);
+    c[ImGuiCol_ChildBg] = ImVec4(0.085f, 0.085f, 0.11f, 1);
+    c[ImGuiCol_PopupBg] = ImVec4(0.10f, 0.10f, 0.13f, 0.98f);
+    c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.06f);
+    c[ImGuiCol_FrameBg] = ImVec4(0.13f, 0.13f, 0.17f, 1);
+    c[ImGuiCol_FrameBgHovered] = ImVec4(0.17f, 0.17f, 0.23f, 1);
+    c[ImGuiCol_FrameBgActive] = ImVec4(0.21f, 0.20f, 0.30f, 1);
+    c[ImGuiCol_Button] = ImVec4(0.15f, 0.15f, 0.20f, 1);
+    c[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.21f, 0.32f, 1);
     c[ImGuiCol_ButtonActive] = accent;
-    c[ImGuiCol_Header] = ImVec4(0.26f, 0.23f, 0.45f, 1);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.32f, 0.28f, 0.58f, 1);
-    c[ImGuiCol_HeaderActive] = accent;
+    c[ImGuiCol_Header] = ImVec4(0.48f, 0.42f, 0.96f, 0.22f);
+    c[ImGuiCol_HeaderHovered] = ImVec4(0.48f, 0.42f, 0.96f, 0.32f);
+    c[ImGuiCol_HeaderActive] = ImVec4(0.48f, 0.42f, 0.96f, 0.45f);
     c[ImGuiCol_SliderGrab] = accent;
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.55f, 0.50f, 0.95f, 1);
-    c[ImGuiCol_CheckMark] = ImVec4(0.65f, 0.60f, 1.0f, 1);
-    c[ImGuiCol_Tab] = ImVec4(0.14f, 0.13f, 0.20f, 1);
-    c[ImGuiCol_TabHovered] = ImVec4(0.32f, 0.28f, 0.58f, 1);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(0.62f, 0.57f, 1.0f, 1);
+    c[ImGuiCol_CheckMark] = ImVec4(0.66f, 0.61f, 1.0f, 1);
+    c[ImGuiCol_Separator] = ImVec4(1, 1, 1, 0.07f);
+    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, 0.10f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1, 1, 1, 0.18f);
+    c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1, 1, 1, 0.25f);
+    c[ImGuiCol_Tab] = ImVec4(0.13f, 0.13f, 0.17f, 1);
+    c[ImGuiCol_TabHovered] = ImVec4(0.22f, 0.21f, 0.32f, 1);
     c[ImGuiCol_TabSelected] = ImVec4(0.26f, 0.23f, 0.45f, 1);
     c[ImGuiCol_PlotHistogram] = accent;
+    c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.025f);
+    c[ImGuiCol_TableBorderLight] = ImVec4(1, 1, 1, 0.05f);
+    c[ImGuiCol_TableHeaderBg] = ImVec4(0.11f, 0.11f, 0.14f, 1);
 }
 
 } // namespace
 
 ImFont* g_video_font = nullptr;
+ImFont* g_font_title = nullptr; // song title
+ImFont* g_font_h2 = nullptr;    // page titles, channel numbers
+ImFont* g_font_small = nullptr; // captions, mixer details
 
 // Estimated scope frame currently leaving the speakers: the last callback
 // filled one device buffer ahead of playback; advance with wall-clock time.
@@ -213,6 +246,12 @@ int main(int argc, char** argv) {
 
     io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
                                              roboto_medium_compressed_size, 16.0f);
+    g_font_title = io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
+                                                            roboto_medium_compressed_size, 25.0f);
+    g_font_h2 = io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
+                                                         roboto_medium_compressed_size, 19.0f);
+    g_font_small = io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
+                                                            roboto_medium_compressed_size, 13.0f);
     // Larger copy used only for text drawn into exported videos.
     g_video_font = io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
                                                             roboto_medium_compressed_size, 48.0f);

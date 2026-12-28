@@ -18,8 +18,8 @@ Os dois alvos compartilham o mesmo código C++: o núcleo de emulação (SPC700 
   pular após 3 s de silêncio
 - Playlist com reordenação (botões ou arrastar), salvar/abrir `.m3u`, importa `.stk`/`.lst`
   do SPC700 Player do Windows
-- Indicadores dos 8 canais do DSP (nível L/R, volume, instrumento, pitch, nota relativa, echo,
-  noise) e mute / solo por canal
+- **Mixer** com uma faixa por canal do DSP (medidor L/R, LED de key-on, instrumento, pitch, nota
+  relativa, volume, echo, noise) e botões M (mute) / S (solo)
 - Velocidade (tempo) e tom (em semitons + cents) **independentes**: como no SPC700 Player original,
   o tom é aplicado dentro do DSP (taxa de leitura das amostras), então mudar o tom não muda o
   andamento e vice-versa. Atalhos `[` / `]`
@@ -30,10 +30,13 @@ Os dois alvos compartilham o mesmo código C++: o núcleo de emulação (SPC700 
   [corrscope](https://github.com/corrscope/corrscope)), normalização por canal, janela e ganho
   ajustáveis, e "Big view" em tela cheia (tecla **V**). Clique num canal para mutar, Ctrl+clique
   para solo
-- **Exportação** (aba **Export**), do jeito que os vídeos de *oscilloscope deconstruction* são feitos:
+- **Exportação** (página **Export**), do jeito que os vídeos de *oscilloscope deconstruction* são feitos:
   - vídeo MP4 com as ondas (master, canais, ou canais + master), 720p a 4K, 30/60 fps
   - áudio do master, de um canal, ou de todos os canais separados (stems)
-- Atalhos de teclado do player original (aba **Keys**)
+- Interface em cartões: barra do player no topo, palco Osciloscópio/Mixer, navegação lateral
+  (Library, Playlist, Export; Settings e Shortcuts à parte) e barra de status com os registradores
+  globais do DSP. Clique com o botão do meio num controle volta ao valor padrão (como no Ableton)
+- Atalhos de teclado do player original (página **Shortcuts**)
 - Web: biblioteca com as músicas da pasta `songs/` + envio de arquivos locais (nada sai do navegador)
 
 ## Formatos de exportação
