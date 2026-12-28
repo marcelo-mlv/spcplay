@@ -1,6 +1,8 @@
 // SDL2 + Dear ImGui entry point shared by the Linux and WebAssembly builds.
 #include <SDL.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 
 #include "app.h"
@@ -25,8 +27,16 @@ SDL_Window* g_window = nullptr;
 SDL_Renderer* g_renderer = nullptr;
 SDL_AudioDeviceID g_audio = 0;
 
+std::atomic<uint64_t> g_cb_written{0};   // scope frames written at last callback
+std::atomic<uint64_t> g_cb_ticks{0};     // performance counter at last callback
+int g_buffer_frames = 1024;
+int g_rate = 48000;
+
 void audio_cb(void*, Uint8* stream, int len) {
-    app().player->render((int16_t*)stream, len / 4);
+    SpcPlayer& p = *app().player;
+    p.render((int16_t*)stream, len / 4);
+    g_cb_written = p.scope_written();
+    g_cb_ticks = SDL_GetPerformanceCounter();
 }
 
 void frame() {
@@ -102,6 +112,22 @@ void apply_style() {
 
 } // namespace
 
+ImFont* g_video_font = nullptr;
+
+// Estimated scope frame currently leaving the speakers: the last callback
+// filled one device buffer ahead of playback; advance with wall-clock time.
+uint64_t audio_play_cursor() {
+    uint64_t written = g_cb_written, ticks = g_cb_ticks;
+    if (!ticks) return written;
+    double elapsed = (double)(SDL_GetPerformanceCounter() - ticks) / SDL_GetPerformanceFrequency();
+    double pos = (double)written - g_buffer_frames + elapsed * g_rate;
+    if (pos > (double)written) pos = (double)written;
+    if (pos < 0) pos = 0;
+    return (uint64_t)pos;
+}
+
+int audio_rate() { return g_rate; }
+
 int main(int argc, char** argv) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
@@ -125,14 +151,25 @@ int main(int argc, char** argv) {
     g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
     if (!g_audio) {
         fprintf(stderr, "SDL_OpenAudioDevice: %s\n", SDL_GetError());
-    } else if (have.freq != want.freq) {
-        SDL_LockAudioDevice(g_audio);
-        app().player.reset(new SpcPlayer(have.freq));
-        SDL_UnlockAudioDevice(g_audio);
+    } else {
+        if (have.freq != want.freq) {
+            SDL_LockAudioDevice(g_audio);
+            app().player.reset(new SpcPlayer(have.freq));
+            SDL_UnlockAudioDevice(g_audio);
+        }
+        g_rate = have.freq;
+        g_buffer_frames = have.samples;
     }
 
+    int win_w = 880, win_h = 860;
+    SDL_Rect usable;
+    // Fit small screens; ignore implausible values some compositors report.
+    if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w >= 640 && usable.h >= 600) {
+        win_w = std::min(win_w, usable.w);
+        win_h = std::min(win_h, usable.h - 40);
+    }
     g_window = SDL_CreateWindow("SNES SPC700 Player", SDL_WINDOWPOS_CENTERED,
-                                SDL_WINDOWPOS_CENTERED, 820, 720,
+                                SDL_WINDOWPOS_CENTERED, win_w, win_h,
                                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!g_window) {
         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
@@ -149,6 +186,9 @@ int main(int argc, char** argv) {
 
     io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
                                              roboto_medium_compressed_size, 16.0f);
+    // Larger copy used only for text drawn into exported videos.
+    g_video_font = io.Fonts->AddFontFromMemoryCompressedTTF(roboto_medium_compressed_data,
+                                                            roboto_medium_compressed_size, 48.0f);
 
     ImGui_ImplSDL2_InitForSDLRenderer(g_window, g_renderer);
     ImGui_ImplSDLRenderer2_Init(g_renderer);

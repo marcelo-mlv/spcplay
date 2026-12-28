@@ -18,6 +18,7 @@ const uint8_t kIplRom[64] = {
 
 constexpr int kSrcRate = 32000;
 constexpr int kChunk = 512; // source frames emulated per refill
+constexpr unsigned kTapFrames = 4096; // DSP voice tap ring (power of two)
 
 inline float cubic(float y0, float y1, float y2, float y3, float t) {
     // Catmull-Rom spline
@@ -35,6 +36,12 @@ SpcPlayer::SpcPlayer(int output_rate) : spc_(new Snes_Spc), out_rate_(output_rat
     spc_->init();
     spc_->init_rom(kIplRom);
     src_.resize(kChunk * 2);
+    src_voice_.resize(kChunk * kVoiceOutStride);
+    tap_ring_.resize(kTapFrames * kVoiceOutStride);
+    scope_.assign((size_t)kScopeChannels * kScopeRing, 0.0f);
+    Spc_Dsp& dsp = spc_->dsp_ref();
+    dsp.voice_tap = tap_ring_.data();
+    dsp.voice_tap_mask = kTapFrames - 1;
 }
 
 SpcPlayer::~SpcPlayer() = default;
@@ -74,6 +81,11 @@ void SpcPlayer::restart_locked() {
     src_frames_ = src_read_ = 0;
     frac_ = 0;
     memset(hist_, 0, sizeof hist_);
+    // Snes_Spc starts each song with a few frames of silence (half its extra
+    // buffer); delay the voice taps by the same amount so they line up.
+    std::fill(tap_ring_.begin(), tap_ring_.end(), (int16_t)0);
+    spc_->dsp_ref().voice_tap_pos = 0;
+    tap_read_ = 0u - (unsigned)(Snes_Spc::extra_size / 4);
     memset(prev_envx_, 0, sizeof prev_envx_);
     memset(keyon_acc_, 0, sizeof keyon_acc_);
 }
@@ -127,6 +139,7 @@ void SpcPlayer::seek(double ms) {
     ended_ = false;
     silence_run_ms_ = 0;
     src_frames_ = src_read_ = 0;
+    tap_read_ = spc_->dsp_ref().voice_tap_pos; // resync voice taps
 }
 
 void SpcPlayer::set_settings(const PlayerSettings& s) {
@@ -154,11 +167,14 @@ int SpcPlayer::mute_mask() {
 }
 
 int SpcPlayer::effective_length_locked() const {
+    if (set_.force_length_ms > 0) return set_.force_length_ms;
     if (set_.length_mode == LengthMode::Endless) return 0;
     return tags_.length_ms > 0 ? tags_.length_ms : set_.default_length_ms;
 }
 
 int SpcPlayer::effective_fade_locked() const {
+    if (set_.force_fade_ms >= 0) return set_.force_fade_ms;
+    if (set_.force_length_ms > 0) return 0;
     if (set_.length_mode == LengthMode::Endless) return 0;
     if (tags_.length_ms > 0) return tags_.fade_ms;
     return set_.default_fade_ms;
@@ -169,6 +185,21 @@ void SpcPlayer::fill_source_locked() {
     src_frames_ = kChunk;
     src_read_ = 0;
 
+    // voice taps for exactly these kChunk frames (the DSP may be a few frames ahead)
+    const short* tap = tap_ring_.data();
+    for (int f = 0; f < kChunk; ++f, ++tap_read_) {
+        const short* t = tap + (tap_read_ & (kTapFrames - 1)) * kVoiceOutStride;
+        float* d = &src_voice_[(size_t)f * kVoiceOutStride];
+        for (int k = 0; k < kVoiceOutStride; ++k) d[k] = t[k];
+    }
+    // main volume scales voices into the master mix (forced to 127 when echo is off)
+    if (set_.echo) {
+        voice_gain_[0] = sext8(spc_->dsp_reg(0x0C)) / 128.0f;
+        voice_gain_[1] = sext8(spc_->dsp_reg(0x1C)) / 128.0f;
+    } else {
+        voice_gain_[0] = voice_gain_[1] = 127 / 128.0f;
+    }
+
     // indicators: sample DSP registers once per chunk (~16 ms)
     for (int v = 0; v < 8; ++v) {
         int envx = spc_->dsp_reg(v * 0x10 + 8);
@@ -177,7 +208,7 @@ void SpcPlayer::fill_source_locked() {
     }
 }
 
-void SpcPlayer::render(int16_t* out, int frames) {
+void SpcPlayer::render(int16_t* out, int frames, float* voice_out) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!loaded_ || !playing_) {
         memset(out, 0, sizeof(int16_t) * 2 * frames);
@@ -188,21 +219,29 @@ void SpcPlayer::render(int16_t* out, int frames) {
     const double ms_per_src = 1000.0 / kSrcRate * set_.speed;
     const int length = effective_length_locked();
     const int fade = effective_fade_locked();
-    const float gain = (float)(set_.amp * set_.volume);
+    const float amp = (float)set_.amp;
+    const float vol = (float)set_.volume;
     const float sep = (float)set_.separation;
 
     for (int i = 0; i < frames; ++i) {
         if (ended_) {
             out[2 * i] = out[2 * i + 1] = 0;
+            if (voice_out) memset(voice_out + (size_t)i * kVoiceOutStride, 0, sizeof(float) * kVoiceOutStride);
             continue;
         }
         frac_ += step;
         while (frac_ >= 1.0) {
             frac_ -= 1.0;
             if (src_read_ >= src_frames_) fill_source_locked();
-            memmove(hist_[0], hist_[1], sizeof(float) * 2 * 3);
+            memmove(hist_[0], hist_[1], sizeof(float) * kSrcCh * 3);
             hist_[3][0] = src_[2 * src_read_];
             hist_[3][1] = src_[2 * src_read_ + 1];
+            const float* vs = &src_voice_[src_read_ * kVoiceOutStride];
+            for (int k = 0; k < kVoiceOutStride; k += 3) {
+                hist_[3][2 + k] = vs[k] * voice_gain_[0];
+                hist_[3][3 + k] = vs[k + 1] * voice_gain_[1];
+                hist_[3][4 + k] = vs[k + 2];
+            }
             ++src_read_;
             pos_ms_ += ms_per_src;
         }
@@ -215,7 +254,7 @@ void SpcPlayer::render(int16_t* out, int frames) {
         l = mid + side;
         r = mid - side;
 
-        float g = gain;
+        float g = amp;
         if (length > 0 && pos_ms_ > length) {
             if (fade > 0 && pos_ms_ < length + fade) {
                 float k = 1.0f - (float)((pos_ms_ - length) / fade);
@@ -225,6 +264,25 @@ void SpcPlayer::render(int16_t* out, int frames) {
                 g = 0;
             }
         }
+        // per-voice outputs and the live scope ring (pre master volume)
+        float* ring = scope_.data();
+        size_t rp = scope_pos_ & (kScopeRing - 1);
+        ring[rp] = l * g;
+        ring[kScopeRing + rp] = r * g;
+        for (int v = 0; v < 8; ++v) {
+            int b = 2 + v * 3;
+            float sc = cubic(hist_[0][b + 2], hist_[1][b + 2], hist_[2][b + 2], hist_[3][b + 2], t) * g;
+            ring[(size_t)(2 + v) * kScopeRing + rp] = sc;
+            if (voice_out) {
+                float* d = voice_out + (size_t)i * kVoiceOutStride + v * 3;
+                d[0] = cubic(hist_[0][b], hist_[1][b], hist_[2][b], hist_[3][b], t) * g;
+                d[1] = cubic(hist_[0][b + 1], hist_[1][b + 1], hist_[2][b + 1], hist_[3][b + 1], t) * g;
+                d[2] = sc;
+            }
+        }
+        ++scope_pos_;
+
+        g *= vol;
         l *= g;
         r *= g;
         float al = std::fabs(l) / 32768.0f, ar = std::fabs(r) / 32768.0f;
@@ -282,4 +340,29 @@ PlayerSnapshot SpcPlayer::snapshot(bool consume) {
     s.echo_feedback = sext8(spc_->dsp_reg(0x0D));
     s.echo_delay = (spc_->dsp_reg(0x7D) & 0x0F) * 16;
     return s;
+}
+
+uint64_t SpcPlayer::scope_written() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return scope_pos_;
+}
+
+void SpcPlayer::read_scope(int c, uint64_t end, int n, float* dst) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const float* ring = scope_.data() + (size_t)c * kScopeRing;
+    for (int i = 0; i < n; ++i) {
+        int64_t idx = (int64_t)end - n + i;
+        bool ok = idx >= 0 && (uint64_t)idx < scope_pos_ && scope_pos_ - (uint64_t)idx <= (uint64_t)kScopeRing;
+        dst[i] = ok ? ring[idx & (kScopeRing - 1)] : 0.0f;
+    }
+}
+
+std::vector<uint8_t> SpcPlayer::file_data() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return file_;
+}
+
+std::string SpcPlayer::file_name() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return name_;
 }

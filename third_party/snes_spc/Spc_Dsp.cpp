@@ -346,6 +346,20 @@ void Spc_Dsp::run( int clock_count )
 
 				pmon_input = output;
 				VREG(v_regs,outx) = (uint8_t) (output >> 8);
+
+				if ( voice_tap ) // spcplay: per-voice tap
+				{
+					short* t = voice_tap + (voice_tap_pos & voice_tap_mask) * voice_tap_frame
+					           + (v - m.voices) * voice_tap_stride;
+					int vl = (int8_t) VREG(v_regs,voll);
+					int vr = (int8_t) VREG(v_regs,volr);
+					int tl = (output * vl) >> 7, tr = (output * vr) >> 7;
+					int ts = (output * ((vl < 0 ? -vl : vl) + (vr < 0 ? -vr : vr))) >> 8;
+					CLAMP16( tl ); CLAMP16( tr ); CLAMP16( ts );
+					t [0] = (short) tl;
+					t [1] = (short) tr;
+					t [2] = (short) ts;
+				}
 			}
 
 			// Soft reset or end of sample
@@ -646,6 +660,7 @@ skip_brr:
 
 		sample_t* out = m.out;
 		WRITE_SAMPLES( l, r, out );
+		if ( voice_tap ) voice_tap_pos++; // spcplay
 		m.out = out;
 	}
 	while ( --count );

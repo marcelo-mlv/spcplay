@@ -22,13 +22,57 @@ Os dois alvos compartilham o mesmo código C++: o núcleo de emulação (SPC700 
   noise) e mute / solo por canal
 - Velocidade (tempo), pitch, amplificação, volume, separação estéreo, liga/desliga echo
   e surround
+- **Osciloscópio em tempo real**: onda do master (mono ou estéreo L/R) e de cada um dos 8 canais,
+  com trigger estabilizado por cruzamento de zero + correlação (no estilo do
+  [corrscope](https://github.com/corrscope/corrscope)), normalização por canal, janela e ganho
+  ajustáveis, e "Big view" em tela cheia (tecla **V**). Clique num canal para mutar, Ctrl+clique
+  para solo
+- **Exportação** (aba **Export**), do jeito que os vídeos de *oscilloscope deconstruction* são feitos:
+  - vídeo MP4 com as ondas (master, canais, ou canais + master), 720p a 4K, 30/60 fps
+  - áudio do master, de um canal, ou de todos os canais separados (stems)
 - Atalhos de teclado do player original (aba **Keys**)
 - Web: biblioteca com as músicas da pasta `songs/` + envio de arquivos locais (nada sai do navegador)
+
+## Formatos de exportação
+
+| Saída | Formato | Por quê |
+|---|---|---|
+| Vídeo | **MP4 (H.264 + AAC)** | Padrão aceito por YouTube e redes sociais e reproduzido em qualquer lugar. Na web, se o navegador não tiver H.264, usa VP9 + Opus dentro do MP4 |
+| Áudio para editar / montar vídeo | **WAV** (16-bit, sem perda) | Melhor para corrscope, DAWs e editores de vídeo; os stems somam exatamente o master (sem echo) |
+| Áudio sem perda e menor | **FLAC** (Linux) | Mesmo conteúdo do WAV com ~50% do tamanho |
+| Áudio para ouvir / compartilhar | **MP3** (até 320 kbps) ou **Opus** (Linux) | Compatibilidade (MP3) ou melhor qualidade por bit (Opus) |
+
+- Taxa de amostragem: 32 kHz é a taxa nativa do S-DSP do SNES (sem reamostragem); 44,1/48 kHz
+  para editores de vídeo.
+- Stems por canal ignoram mutes e echo (são o canal "seco", com o volume e o pan dele); o master
+  inclui echo e respeita os canais mutados.
+- Velocidade, pitch, amplificação e echo seguem as configurações atuais do player.
+- No Linux, FLAC/MP3/Opus/MP4 usam o `ffmpeg` (`sudo apt install ffmpeg`); WAV não precisa de nada.
+  Na web tudo roda no navegador (WebCodecs para vídeo, [lamejs](https://github.com/zhuker/lamejs)
+  para MP3); vários arquivos são baixados num `.zip`.
+
+### Linha de comando (`spcplay-export`)
+
+Para exportar em lote, sem interface:
+
+```sh
+# vídeo 1080p60 com os 8 canais + master
+./build/spcplay-export "songs/Super Metroid (EMU).zophar/05 Brinstar Overgrown with Vegetation Area.spc" -o brinstar.mp4
+# só o master, em 4K, janela de 25 ms, estéreo
+./build/spcplay-export song.spc -o out.mp4 --layout master --size 3840x2160 --window 25 --stereo
+# stems em WAV (master + ch1..ch8) e um canal em FLAC na taxa nativa
+./build/spcplay-export song.spc -o "pasta/Song" --audio --stems
+./build/spcplay-export song.spc -o canal3 --audio --channel 3 --format flac --rate 32000
+```
+
+Outras opções: `--fps`, `--gain`, `--no-normalize`, `--no-trigger`, `--line`, `--no-glow`,
+`--no-labels`, `--no-title`, `--length SEG`, `--fade SEG`, `--speed`, `--pitch`, `--no-echo`,
+`--mute 1,2`, `--format wav|flac|mp3|opus`, `--mono`.
 
 ## Compilar no Linux
 
 Dependências: CMake ≥ 3.16, compilador C++17, SDL2 (`sudo apt install libsdl2-dev`).
-Para diálogos de arquivo: `zenity` (GNOME) ou `kdialog` (KDE).
+Para diálogos de arquivo: `zenity` (GNOME) ou `kdialog` (KDE). Para exportar MP4/MP3/FLAC/Opus: `ffmpeg`.
 
 ```sh
 cmake -B build -S .
@@ -58,14 +102,17 @@ Cada push na branch `main` publica o site no GitHub Pages pelo workflow
 
 | Pasta | Conteúdo |
 |---|---|
-| `core/` | `SpcPlayer` (emulação, resampler de pitch, fade, mute, indicadores) e parser ID666 |
-| `app/` | Interface ImGui + camada de plataforma (`platform_native.cpp` / `platform_web.cpp`) |
+| `core/` | `SpcPlayer` (emulação, captura por canal, resampler, fade, mute), osciloscópio (`scope.cpp`) e parser ID666 |
+| `app/` | Interface ImGui, exportador (`exporter.cpp`: render offline + rasterizador de vídeo) e camada de plataforma |
+| `tools/spc_export.cpp` | Exportador de linha de comando |
 | `web/shell.html` | Página HTML que hospeda o WebAssembly (upload e drag & drop) |
-| `third_party/` | snes_spc (LGPL 2.1) e Dear ImGui (MIT), com a fonte Roboto embutida |
+| `third_party/` | snes_spc (LGPL 2.1, com um "tap" por canal no DSP) e Dear ImGui (MIT), com a fonte Roboto embutida |
+| `web/vendor/` | lamejs (LGPL) e mp4-muxer (MIT), carregados só ao exportar na web |
 | `original-windows/` | Binários originais do SPC700 Player para Windows (GPLv2) |
 | `songs/` | Músicas de exemplo |
 
 ## Licença
 
-GPL v2 (veja `LICENSE`). snes_spc é LGPL 2.1, Dear ImGui é MIT, Roboto é Apache 2.0.
+GPL v2 (veja `LICENSE`). snes_spc é LGPL 2.1, Dear ImGui é MIT, Roboto é Apache 2.0,
+lamejs é LGPL (baseado no [LAME](https://lame.sourceforge.net)), mp4-muxer é MIT.
 As músicas em `songs/` pertencem aos seus respectivos detentores de direitos.

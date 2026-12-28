@@ -108,6 +108,15 @@ public:
 		int volume [2];         // copy of volume from DSP registers, with surround disabled
 		int enabled;            // -1 if enabled, 0 if muted
 	};
+
+	// spcplay: per-voice tap for oscilloscopes / stem export. When voice_tap is
+	// set, every generated sample frame writes voice_tap_stride shorts per voice
+	// (left, right, scope) to voice_tap[(voice_tap_pos & voice_tap_mask) * 24 + voice * 3]
+	// and then increments voice_tap_pos. Values ignore muting.
+	enum { voice_tap_stride = 3, voice_tap_frame = voice_count * voice_tap_stride };
+	short*   voice_tap = nullptr;
+	unsigned voice_tap_mask = 0;
+	unsigned voice_tap_pos = 0;
 private:
 	struct state_t
 	{

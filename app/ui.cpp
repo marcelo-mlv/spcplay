@@ -195,7 +195,10 @@ void save_config() {
       << "\nseparation=" << s.separation << "\necho=" << s.echo << "\nsurround=" << s.surround
       << "\nendless=" << (s.length_mode == LengthMode::Endless) << "\ndeflen=" << s.default_length_ms
       << "\ndeffade=" << s.default_fade_ms << "\nsilence=" << s.silence_detect
-      << "\norder=" << (int)a.order << "\nhex=" << a.hex << "\nmute=" << a.player->mute_mask() << "\n";
+      << "\norder=" << (int)a.order << "\nhex=" << a.hex << "\nmute=" << a.player->mute_mask()
+      << "\nscope_layout=" << (int)a.scope_layout << "\nscope_window=" << a.scope.window_ms
+      << "\nscope_gain=" << a.scope.gain << "\nscope_norm=" << a.scope.normalize
+      << "\nscope_trig=" << a.scope.trigger << "\nscope_stereo=" << a.scope.stereo_master << "\n";
     platform::save_value("settings", o.str());
     platform::save_value("playlist", a.playlist.to_m3u());
 }
@@ -224,6 +227,12 @@ void load_config() {
         else if (k == "order") a.order = (PlayOrder)std::clamp((int)v, 0, 4);
         else if (k == "hex") a.hex = v != 0;
         else if (k == "mute") a.player->set_mute_mask((int)v);
+        else if (k == "scope_layout") a.scope_layout = (ScopeLayout)std::clamp((int)v, 0, 2);
+        else if (k == "scope_window") a.scope.window_ms = std::clamp((float)v, 5.0f, 200.0f);
+        else if (k == "scope_gain") a.scope.gain = std::clamp((float)v, 0.25f, 8.0f);
+        else if (k == "scope_norm") a.scope.normalize = v != 0;
+        else if (k == "scope_trig") a.scope.trigger = v != 0;
+        else if (k == "scope_stereo") a.scope.stereo_master = v != 0;
     }
     a.playlist = Playlist::from_m3u(platform::load_value("playlist"), "");
 }
@@ -268,6 +277,7 @@ void handle_shortcuts() {
         if (pressed(ImGuiKey_Insert)) platform::open_files_dialog(true);
         if (pressed(ImGuiKey_Delete)) { a.playlist.remove(a.selected); mark_dirty(); }
         if (pressed(ImGuiKey_F12) || pressed(ImGuiKey_Pause)) { a.hex = !a.hex; mark_dirty(); }
+        if (pressed(ImGuiKey_V)) a.scope_big = !a.scope_big;
         // keypad layout from the original player
         if (pressed(ImGuiKey_Keypad0)) p.stop();
         if (pressed(ImGuiKey_Keypad5)) toggle_play();
@@ -649,6 +659,283 @@ void draw_library() {
 
 } // namespace
 
+// ------------------------------------------------------------- oscilloscope
+
+uint64_t audio_play_cursor();
+int audio_rate();
+
+namespace {
+
+ScopeBank g_scope;
+std::vector<float> g_fetch_tmp;
+
+ImU32 scope_color(int idx, float alpha = 1.0f) {
+    unsigned c = kScopeColors[idx];
+    return IM_COL32((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, (int)(255 * alpha));
+}
+
+void draw_wave(ImDrawList* dl, const std::vector<float>& w, ImVec2 p0, ImVec2 size, ImU32 col, float thick) {
+    if (w.empty()) return;
+    int n = std::min((int)w.size(), std::max(2, (int)(size.x * 2)));
+    static std::vector<ImVec2> pts;
+    pts.resize(n);
+    float mid = p0.y + size.y * 0.5f, amp = size.y * 0.45f;
+    for (int i = 0; i < n; ++i) {
+        float t = (float)i / (n - 1);
+        int k = (int)(t * (w.size() - 1));
+        pts[i] = ImVec2(p0.x + t * size.x, mid - w[k] * amp);
+    }
+    dl->AddPolyline(pts.data(), n, col, ImDrawFlags_None, thick);
+}
+
+void draw_scope(const PlayerSnapshot& s, float height) {
+    App& a = app();
+    SpcPlayer& p = *a.player;
+    ImGuiIO& io = ImGui::GetIO();
+
+    // controls
+    const char* layouts[] = {"Master", "Channels", "Channels + master"};
+    int lay = (int)a.scope_layout;
+    ImGui::SetNextItemWidth(150);
+    if (ImGui::Combo("##layout", &lay, layouts, 3)) { a.scope_layout = (ScopeLayout)lay; mark_dirty(); }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    if (ImGui::SliderFloat("##win", &a.scope.window_ms, 5, 200, "Window %.0f ms")) mark_dirty();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(110);
+    if (ImGui::SliderFloat("##gain", &a.scope.gain, 0.25f, 8, "Gain %.2fx", ImGuiSliderFlags_Logarithmic)) mark_dirty();
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Normalize", &a.scope.normalize)) mark_dirty();
+    ImGui::SetItemTooltip("Auto-scale each channel to its recent peak");
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Trigger", &a.scope.trigger)) mark_dirty();
+    ImGui::SetItemTooltip("Stabilize periodic waves (zero-crossing + correlation, like corrscope)");
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Stereo", &a.scope.stereo_master)) mark_dirty();
+    ImGui::SetItemTooltip("Show master left (blue) and right (pink) separately");
+    ImGui::SameLine();
+    if (ImGui::Button(a.scope_big ? "Exit big view (V)" : "Big view (V)")) a.scope_big = !a.scope_big;
+
+    // data
+    int rate = audio_rate();
+    // centre the window on what is playing now (the ring runs ahead of playback)
+    uint64_t cursor = std::min(audio_play_cursor() + (uint64_t)(a.scope.window_ms * rate / 2000.0f), p.scope_written());
+    g_scope.compute(a.scope, rate, io.DeltaTime, [&](int c, float* dst, int n) { p.read_scope(c, cursor, n, dst); });
+
+    // canvas
+    ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImVec2 size(ImGui::GetContentRegionAvail().x, height > 0 ? height : ImGui::GetContentRegionAvail().y);
+    if (size.y < 60) size.y = 60;
+    ImGui::InvisibleButton("##scope", size);
+    bool clicked = ImGui::IsItemClicked();
+    ImVec2 mouse = io.MousePos;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p0, ImVec2(p0.x + size.x, p0.y + size.y), IM_COL32(10, 10, 16, 255));
+    int cols = size.x < 520 ? 2 : 4;
+    auto cells = scope_layout(a.scope_layout, p0.x, p0.y, size.x, size.y, cols);
+    int mute = p.mute_mask();
+    float thick = size.y > 400 ? 2.0f : 1.5f;
+    for (const ScopeCell& c : cells) {
+        ImVec2 cp(c.x + 2, c.y + 2), cs(c.w - 4, c.h - 4);
+        dl->AddRect(cp, ImVec2(cp.x + cs.x, cp.y + cs.y), IM_COL32(40, 38, 60, 255), 3);
+        dl->AddLine(ImVec2(cp.x, cp.y + cs.y * 0.5f), ImVec2(cp.x + cs.x, cp.y + cs.y * 0.5f), IM_COL32(32, 30, 48, 255));
+        dl->PushClipRect(cp, ImVec2(cp.x + cs.x, cp.y + cs.y), true);
+        char label[48];
+        if (c.ch < 0) {
+            if (a.scope.stereo_master) {
+                draw_wave(dl, g_scope.wave(0), cp, cs, IM_COL32(0x4D, 0xD4, 0xF7, 220), thick);
+                draw_wave(dl, g_scope.wave(1), cp, cs, IM_COL32(0xF7, 0x83, 0xAC, 220), thick);
+            } else {
+                draw_wave(dl, g_scope.wave(0), cp, cs, scope_color(0), thick);
+            }
+            snprintf(label, sizeof label, "Master");
+            dl->AddText(ImVec2(cp.x + 6, cp.y + 3), scope_color(0, 0.8f), label);
+        } else {
+            bool muted = mute >> c.ch & 1;
+            draw_wave(dl, g_scope.wave(2 + c.ch), cp, cs, scope_color(1 + c.ch, muted ? 0.25f : 1.0f), thick);
+            const VoiceState& vs = s.voices[c.ch];
+            if (muted) snprintf(label, sizeof label, "%d  muted", c.ch + 1);
+            else snprintf(label, sizeof label, a.hex ? "%d  #%02X" : "%d  #%d", c.ch + 1, vs.srcn);
+            dl->AddText(ImVec2(cp.x + 6, cp.y + 3), scope_color(1 + c.ch, muted ? 0.4f : 0.9f), label);
+            if (clicked && mouse.x >= c.x && mouse.x < c.x + c.w && mouse.y >= c.y && mouse.y < c.y + c.h) {
+                p.set_mute_mask(io.KeyCtrl ? (0xFF & ~(1 << c.ch)) : (mute ^ (1 << c.ch)));
+                mark_dirty();
+            }
+        }
+        dl->PopClipRect();
+    }
+    if (ImGui::IsItemHovered() && a.scope_layout != ScopeLayout::Master)
+        ImGui::SetTooltip("Click a channel to mute it, Ctrl+click to solo");
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ export
+
+extern ImFont* g_video_font;
+std::shared_ptr<GlyphFont> glyph_font_from_imgui(ImFont* font);
+
+namespace {
+
+std::shared_ptr<const GlyphFont> capture_video_font() {
+    static std::shared_ptr<const GlyphFont> cached;
+    if (!cached && g_video_font) cached = glyph_font_from_imgui(g_video_font);
+    return cached;
+}
+
+std::string safe_name(std::string s) {
+    for (auto& c : s)
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+            c = '_';
+    while (!s.empty() && (s.back() == ' ' || s.back() == '.')) s.pop_back();
+    return s.empty() ? "spc" : s;
+}
+
+void start_export(const PlayerSnapshot& s, ExportKind kind) {
+    App& a = app();
+    ExportJob job;
+    job.spc = a.player->file_data();
+    if (job.spc.empty()) return;
+    const SpcTags& t = s.tags;
+    std::string song = t.title.empty() ? basename_of(s.filename) : t.title;
+    if (song.size() > 4 && (song.substr(song.size() - 4) == ".spc" || song.substr(song.size() - 4) == ".SPC"))
+        song = song.substr(0, song.size() - 4);
+    job.title = t.game.empty() ? song : song + "  -  " + t.game;
+    job.base_name = safe_name(t.game.empty() ? song : t.game + " - " + song);
+    job.settings = a.settings;
+    job.mute = a.player->mute_mask();
+    job.options = a.export_opt;
+    job.options.kind = kind;
+    job.options.style = a.scope;
+    job.options.layout = a.scope_layout;
+    job.font = capture_video_font();
+    platform::start_export(std::move(job));
+}
+
+void draw_export(const PlayerSnapshot& s) {
+    App& a = app();
+    ExportOptions& o = a.export_opt;
+    ExportStatus st = platform::export_status();
+    bool web = platform::is_web();
+
+    if (st.running) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%.0f%%", st.progress * 100);
+        ImGui::ProgressBar(st.progress, ImVec2(-90, 0), buf);
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(-1, 0))) platform::cancel_export();
+        ImGui::TextDisabled("%s", st.message.c_str());
+        return;
+    }
+    if (!st.message.empty()) ImGui::TextColored(ImVec4(0.6f, 0.9f, 0.6f, 1), "%s", st.message.c_str());
+    if (!s.loaded) {
+        ImGui::TextDisabled("Load a song to export it.");
+        return;
+    }
+
+    ImGui::BeginChild("export", ImVec2(0, 0));
+    // ---- duration
+    ImGui::SeparatorText("Length");
+    bool custom = o.length_ms > 0;
+    if (ImGui::Checkbox("Custom length", &custom)) {
+        o.length_ms = custom ? std::max(10000, s.length_ms > 0 ? s.length_ms : 120000) : 0;
+        if (custom && o.fade_ms < 0) o.fade_ms = 5000;
+    }
+    ImGui::SameLine();
+    if (custom) {
+        float len = o.length_ms / 1000.0f, fade = std::max(0, o.fade_ms) / 1000.0f;
+        ImGui::SetNextItemWidth(160);
+        if (ImGui::SliderFloat("##len", &len, 1, 900, "%.0f s")) o.length_ms = (int)(len * 1000);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::SliderFloat("fade##f", &fade, 0, 30, "%.0f s")) o.fade_ms = (int)(fade * 1000);
+    } else {
+        ImGui::TextDisabled("song length: %s + %s fade", fmt_time(s.length_ms).c_str(), fmt_time(s.fade_ms).c_str());
+    }
+    ImGui::TextDisabled("Speed, pitch, amplification, echo and muted channels follow the current settings.");
+
+    // ---- video
+    ImGui::SeparatorText("Oscilloscope video (MP4)");
+    struct Res { const char* name; int w, h; };
+    static const Res res[] = {{"1280 x 720", 1280, 720},   {"1920 x 1080", 1920, 1080}, {"2560 x 1440", 2560, 1440},
+                              {"3840 x 2160 (4K)", 3840, 2160}, {"1080 x 1080 (square)", 1080, 1080},
+                              {"1080 x 1920 (vertical)", 1080, 1920}};
+    int ri = 1;
+    for (int i = 0; i < IM_ARRAYSIZE(res); ++i)
+        if (res[i].w == o.width && res[i].h == o.height) ri = i;
+    ImGui::SetNextItemWidth(190);
+    if (ImGui::BeginCombo("Resolution", res[ri].name)) {
+        for (int i = 0; i < IM_ARRAYSIZE(res); ++i)
+            if (ImGui::Selectable(res[i].name, i == ri)) { o.width = res[i].w; o.height = res[i].h; }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    int fps_i = o.fps >= 60 ? 1 : 0;
+    const char* fps_names[] = {"30 fps", "60 fps"};
+    ImGui::SetNextItemWidth(90);
+    if (ImGui::Combo("##fps", &fps_i, fps_names, 2)) o.fps = fps_i ? 60 : 30;
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(120);
+    ImGui::SliderFloat("Line", &o.line_width, 1, 8, "%.1f px");
+    ImGui::Checkbox("Glow", &o.glow);
+    ImGui::SameLine();
+    ImGui::Checkbox("Labels", &o.labels);
+    ImGui::SameLine();
+    ImGui::Checkbox("Title", &o.title);
+    ImGui::TextDisabled("Layout, window, gain, normalize, trigger and stereo come from the Oscilloscope panel.");
+    bool vid_ok = platform::video_supported();
+    ImGui::BeginDisabled(!vid_ok);
+    if (ImGui::Button("Export video", ImVec2(160, 0))) start_export(s, ExportKind::Video);
+    ImGui::EndDisabled();
+    if (!vid_ok)
+        ImGui::TextColored(ImVec4(1, 0.7f, 0.4f, 1), web ? "This browser can't encode video (needs WebCodecs: Chrome, Edge, Safari 17+, Firefox 130+)."
+                                                         : "Video export needs ffmpeg (sudo apt install ffmpeg).");
+
+    // ---- audio
+    ImGui::SeparatorText("Audio");
+    const char* targets[] = {"Master mix", "All channels (master + 8 stems)", "One channel"};
+    int ti = (int)o.target;
+    ImGui::SetNextItemWidth(260);
+    if (ImGui::Combo("##target", &ti, targets, 3)) o.target = (AudioTarget)ti;
+    if (o.target == AudioTarget::Channel) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90);
+        int ch = o.channel + 1;
+        if (ImGui::SliderInt("##ch", &ch, 1, 8, "Ch %d")) o.channel = ch - 1;
+    }
+    const char* fmts[] = {"WAV (lossless)", "FLAC (lossless)", "MP3", "Opus"};
+    int fi = (int)o.format;
+    if (!platform::format_supported(o.format)) fi = 0, o.format = AudioFormat::Wav;
+    ImGui::SetNextItemWidth(160);
+    if (ImGui::BeginCombo("Format", fmts[fi])) {
+        for (int i = 0; i < 4; ++i) {
+            bool ok = platform::format_supported((AudioFormat)i);
+            if (!ok) continue;
+            if (ImGui::Selectable(fmts[i], i == fi)) o.format = (AudioFormat)i;
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    const int rates[] = {32000, 44100, 48000};
+    const char* rate_names[] = {"32 kHz (native)", "44.1 kHz", "48 kHz"};
+    int rix = o.sample_rate == 32000 ? 0 : o.sample_rate == 44100 ? 1 : 2;
+    ImGui::SetNextItemWidth(140);
+    if (ImGui::Combo("##rate", &rix, rate_names, 3)) o.sample_rate = rates[rix];
+    if (o.format == AudioFormat::Mp3) {
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(110);
+        ImGui::SliderInt("##kbps", &o.mp3_kbps, 128, 320, "%d kbps");
+    }
+    if (o.target != AudioTarget::Master) ImGui::Checkbox("Stereo stems (keep each channel's panning)", &o.stems_stereo);
+    if (ImGui::Button("Export audio", ImVec2(160, 0))) start_export(s, ExportKind::Audio);
+    ImGui::TextDisabled(web ? "Several files are downloaded as one .zip."
+                            : "All channels: pick a folder; files are named \"<song> - ch1.wav\" etc.");
+    ImGui::TextDisabled("Stems ignore mutes and echo; the master mix includes echo and respects mutes.");
+    ImGui::EndChild();
+}
+
+} // namespace
+
 void draw_ui() {
     App& a = app();
     PlayerSnapshot s = a.player->snapshot();
@@ -658,9 +945,16 @@ void draw_ui() {
     ImGui::Begin("SNES SPC700 Player", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings);
+    if (a.scope_big) {
+        draw_transport(s);
+        draw_scope(s, 0);
+        ImGui::End();
+        return;
+    }
     draw_header(s);
     draw_transport(s);
-    if (ImGui::CollapsingHeader("Channels", ImGuiTreeNodeFlags_DefaultOpen)) draw_channels(s);
+    if (ImGui::CollapsingHeader("Oscilloscope", ImGuiTreeNodeFlags_DefaultOpen)) draw_scope(s, 220);
+    if (ImGui::CollapsingHeader("Channels")) draw_channels(s);
     if (ImGui::BeginTabBar("tabs")) {
         if (platform::is_web() && ImGui::BeginTabItem("Library")) {
             draw_library();
@@ -668,6 +962,10 @@ void draw_ui() {
         }
         if (ImGui::BeginTabItem("Playlist")) {
             draw_playlist();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Export")) {
+            draw_export(s);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Settings")) {
@@ -695,6 +993,7 @@ void draw_ui() {
                 "Ctrl+F1..F8         Solo channel\n"
                 "F9 / Ctrl+F9        Invert mutes / unmute all\n"
                 "F12                 Decimal / hex numbers\n"
+                "V                   Big oscilloscope view\n"
                 "Keypad 0/5/2/8/4/6  Stop/play/next/prev/seek\n"
                 "Keypad - / +        Volume");
             ImGui::EndChild();

@@ -14,7 +14,8 @@ add_library(spccore STATIC
   third_party/snes_spc/Spc_Dsp.cpp
   third_party/snes_spc/Spc_Filter.cpp
   core/id666.cpp
-  core/spc_player.cpp)
+  core/spc_player.cpp
+  core/scope.cpp)
 target_include_directories(spccore PUBLIC core third_party/snes_spc)
 target_compile_definitions(spccore PRIVATE NDEBUG)
 
@@ -44,11 +45,11 @@ else()
 endif()
 
 # --- app ------------------------------------------------------------------
-set(APP_SOURCES app/main.cpp app/ui.cpp app/playlist.cpp)
+set(APP_SOURCES app/main.cpp app/ui.cpp app/playlist.cpp app/exporter.cpp app/glyph_font.cpp)
 if(EMSCRIPTEN)
   list(APPEND APP_SOURCES app/platform_web.cpp)
 else()
-  list(APPEND APP_SOURCES app/platform_native.cpp)
+  list(APPEND APP_SOURCES app/platform_native.cpp app/export_native.cpp)
 endif()
 
 add_executable(spcplay ${APP_SOURCES})
@@ -61,15 +62,18 @@ if(EMSCRIPTEN)
     -sALLOW_MEMORY_GROWTH=1
     -sFETCH=1
     -sEXPORTED_FUNCTIONS=_main,_web_open_file,_malloc,_free
-    -sEXPORTED_RUNTIME_METHODS=ccall,HEAPU8
+    -sEXPORTED_RUNTIME_METHODS=ccall,HEAPU8,UTF8ToString
     --shell-file ${CMAKE_SOURCE_DIR}/web/shell.html)
   set_property(TARGET spcplay APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/web/shell.html)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(spcplay PRIVATE Threads::Threads)
+  add_executable(spcplay-export tools/spc_export.cpp app/exporter.cpp app/export_native.cpp app/glyph_font.cpp)
+  target_include_directories(spcplay-export PRIVATE app)
+  target_link_libraries(spcplay-export PRIVATE spccore imgui Threads::Threads)
   add_executable(spc_render_test tools/spc_render_test.cpp)
   target_link_libraries(spc_render_test PRIVATE spccore)
   include(GNUInstallDirs)
-  install(TARGETS spcplay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(TARGETS spcplay spcplay-export RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   install(FILES packaging/spcplay.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 endif()

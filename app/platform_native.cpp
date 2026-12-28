@@ -1,13 +1,19 @@
 // Linux desktop platform layer: zenity/kdialog file pickers and a config dir.
+#include <signal.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 
 #include "app.h"
+#include "export_native.h"
 
 namespace {
 
@@ -88,7 +94,10 @@ std::vector<std::string> pick_files(bool save, const std::string& title) {
 
 namespace platform {
 
-void init() { g_last_dir = load_value("lastdir"); }
+void init() {
+    g_last_dir = load_value("lastdir");
+    signal(SIGPIPE, SIG_IGN); // a dying ffmpeg must not kill the player
+}
 
 bool is_web() { return false; }
 
@@ -141,6 +150,82 @@ std::string load_value(const std::string& key) {
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+} // namespace platform
+
+// ------------------------------------------------------------------ export
+
+namespace {
+
+std::mutex g_ex_mu;
+ExportStatus g_ex_status;
+std::atomic<bool> g_ex_cancel{false};
+std::thread g_ex_thread;
+int g_has_ffmpeg = -1;
+
+void set_status(bool running, float progress, const std::string& msg) {
+    std::lock_guard<std::mutex> lk(g_ex_mu);
+    g_ex_status.running = running;
+    g_ex_status.progress = progress;
+    if (!msg.empty() || !running) g_ex_status.message = msg;
+}
+
+} // namespace
+
+namespace platform {
+
+bool format_supported(AudioFormat f) {
+    if (f == AudioFormat::Wav) return true;
+    if (g_has_ffmpeg < 0) g_has_ffmpeg = has_cmd("ffmpeg") ? 1 : 0;
+    return g_has_ffmpeg == 1;
+}
+
+bool video_supported() { return format_supported(AudioFormat::Mp3); }
+
+ExportStatus export_status() {
+    std::lock_guard<std::mutex> lk(g_ex_mu);
+    return g_ex_status;
+}
+
+void cancel_export() { g_ex_cancel = true; }
+
+void start_export(ExportJob job) {
+    if (export_status().running) return;
+    if (g_ex_thread.joinable()) g_ex_thread.join();
+    const ExportOptions& o = job.options;
+    std::string start = (g_last_dir.empty() ? std::string(getenv("HOME") ? getenv("HOME") : ".") + "/" : g_last_dir);
+    std::string out;
+    bool multi = o.kind == ExportKind::Audio && o.target == AudioTarget::AllChannels;
+    if (!has_cmd("zenity") && !has_cmd("kdialog")) {
+        out = start + job.base_name; // no dialog available: save next to the last folder
+    } else if (multi) {
+        auto r = run_lines(has_cmd("zenity")
+                               ? "zenity --file-selection --directory --title='Folder for the audio files' --filename=" + shell_quote(start) + " 2>/dev/null"
+                               : "kdialog --getexistingdirectory " + shell_quote(start) + " 2>/dev/null");
+        if (r.empty()) return;
+        out = r[0] + "/" + job.base_name;
+    } else {
+        std::string ext = o.kind == ExportKind::Video ? ".mp4" : export_ext(o.format);
+        std::string suggested = start + job.base_name +
+                                (o.kind == ExportKind::Audio && o.target == AudioTarget::Channel
+                                     ? " - ch" + std::to_string(o.channel + 1) : "") + ext;
+        auto r = run_lines(has_cmd("zenity")
+                               ? "zenity --file-selection --save --confirm-overwrite --title='Export' --filename=" + shell_quote(suggested) + " 2>/dev/null"
+                               : "kdialog --getsavefilename " + shell_quote(suggested) + " 2>/dev/null");
+        if (r.empty()) return;
+        out = r[0];
+        if (out.size() < ext.size() || out.substr(out.size() - ext.size()) != ext) out += ext;
+    }
+    g_ex_cancel = false;
+    set_status(true, 0, "Starting...");
+    g_ex_thread = std::thread([job = std::move(job), out]() mutable {
+        std::string msg;
+        bool ok = export_native(std::move(job), out,
+                                [](float p, const std::string& m) { set_status(true, p, m); }, g_ex_cancel, &msg);
+        set_status(false, ok ? 1.0f : 0.0f, msg);
+    });
+    g_ex_thread.detach();
 }
 
 } // namespace platform

@@ -48,7 +48,53 @@ EM_JS(char*, js_load, (const char* key), {
     return stringToNewUTF8(v || "");
 });
 
+// ------------------------------------------------------------------ export
+// JavaScript drives the export loop (see web/shell.html, spcExportRun): it
+// calls exp_step() repeatedly and encodes what each step produced.
+
+namespace {
+std::unique_ptr<Exporter> g_ex;
+ExportStatus g_ex_status;
+bool g_ex_cancel = false;
+std::vector<std::vector<int16_t>> g_ex_tracks; // audio export accumulators
+} // namespace
+
+EM_JS(void, js_export_run, (int kind, int format, int width, int height, int fps, int rate, int kbps, int ntracks,
+                            const char* base),
+      { window.spcExportRun(kind, format, width, height, fps, rate, kbps, ntracks, UTF8ToString(base)); });
+
+EM_JS(int, js_video_supported, (), { return (typeof VideoEncoder !== "undefined" && typeof VideoFrame !== "undefined") ? 1 : 0; });
+
 extern "C" {
+
+EMSCRIPTEN_KEEPALIVE int exp_step() {
+    if (!g_ex || g_ex_cancel) return 0;
+    if (!g_ex->step()) return 0;
+    if (g_ex->options().kind == ExportKind::Audio)
+        for (size_t t = 0; t < g_ex_tracks.size(); ++t) {
+            const auto& a = g_ex->step_audio((int)t);
+            g_ex_tracks[t].insert(g_ex_tracks[t].end(), a.begin(), a.end());
+        }
+    g_ex_status.progress = (float)g_ex->progress() * 0.97f;
+    return 1;
+}
+EMSCRIPTEN_KEEPALIVE const uint8_t* exp_frame() { return g_ex ? g_ex->frame() : nullptr; }
+EMSCRIPTEN_KEEPALIVE const int16_t* exp_step_audio() { return g_ex ? g_ex->step_audio(0).data() : nullptr; }
+EMSCRIPTEN_KEEPALIVE int exp_step_audio_len() { return g_ex ? (int)g_ex->step_audio(0).size() : 0; }
+EMSCRIPTEN_KEEPALIVE const int16_t* exp_track_ptr(int i) { return g_ex_tracks[i].data(); }
+EMSCRIPTEN_KEEPALIVE int exp_track_len(int i) { return (int)g_ex_tracks[i].size(); }
+EMSCRIPTEN_KEEPALIVE int exp_track_channels(int i) { return g_ex->tracks()[i].channels; }
+EMSCRIPTEN_KEEPALIVE const char* exp_track_name(int i) { return g_ex->tracks()[i].name.c_str(); }
+EMSCRIPTEN_KEEPALIVE int exp_cancelled() { return g_ex_cancel ? 1 : 0; }
+EMSCRIPTEN_KEEPALIVE void exp_message(const char* msg) { g_ex_status.message = msg; }
+EMSCRIPTEN_KEEPALIVE void exp_set_progress(float p) { g_ex_status.progress = p; }
+EMSCRIPTEN_KEEPALIVE void exp_done(int ok, const char* msg) {
+    g_ex_status.running = false;
+    g_ex_status.progress = ok ? 1.0f : 0.0f;
+    g_ex_status.message = g_ex_cancel ? "Export cancelled." : msg;
+    g_ex.reset();
+    g_ex_tracks.clear();
+}
 
 // Called from the page (file picker / drag & drop). flags bit0 = play now.
 EMSCRIPTEN_KEEPALIVE void web_open_file(const char* name, uint8_t* bytes, int len, int flags) {
@@ -126,6 +172,37 @@ std::string load_value(const std::string& key) {
     std::string r = s;
     free(s);
     return r;
+}
+
+} // namespace platform
+
+namespace platform {
+
+bool format_supported(AudioFormat f) { return f == AudioFormat::Wav || f == AudioFormat::Mp3; }
+
+bool video_supported() { return js_video_supported() != 0; }
+
+ExportStatus export_status() { return g_ex_status; }
+
+void cancel_export() { g_ex_cancel = true; }
+
+void start_export(ExportJob job) {
+    if (g_ex_status.running) return;
+    g_ex.reset(new Exporter);
+    std::string err;
+    const ExportOptions o = job.options;
+    if (!g_ex->begin(std::move(job.spc), job.title, job.settings, job.mute, o, job.font, &err)) {
+        g_ex_status = {false, 0, "Export failed: " + err};
+        g_ex.reset();
+        return;
+    }
+    g_ex_cancel = false;
+    g_ex_status = {true, 0, o.kind == ExportKind::Video ? "Rendering video..." : "Rendering audio..."};
+    g_ex_tracks.assign(g_ex->tracks().size(), {});
+    std::string base = job.base_name;
+    if (o.kind == ExportKind::Audio && o.target == AudioTarget::Channel) base += " - ch" + std::to_string(o.channel + 1);
+    js_export_run(o.kind == ExportKind::Video ? 1 : 0, (int)o.format, g_ex->width(), g_ex->height(), o.fps,
+                  g_ex->sample_rate(), o.mp3_kbps, (int)g_ex->tracks().size(), base.c_str());
 }
 
 } // namespace platform

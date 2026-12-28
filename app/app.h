@@ -7,7 +7,9 @@
 #include <string>
 #include <vector>
 
+#include "exporter.h"
 #include "playlist.h"
+#include "scope.h"
 #include "spc_player.h"
 
 enum class PlayOrder { Sequential, RepeatAll, RepeatOne, Shuffle, Single };
@@ -36,6 +38,13 @@ struct App {
     bool library_loaded = false;
     double seek_step_ms = 5000;
     bool quit = false;
+
+    // oscilloscope
+    ScopeStyle scope;
+    ScopeLayout scope_layout = ScopeLayout::ChannelsAndMaster;
+    bool scope_big = false; // scope fills the window
+
+    ExportOptions export_opt;
 
     // Loads bytes into the player and starts playback.
     bool play_bytes(std::vector<uint8_t> bytes, const std::string& name);
@@ -68,4 +77,10 @@ bool is_web();
 void save_playlist_dialog();
 void load_playlist_dialog();
 void load_library(); // web: fetch songs.json
+// Export (runs in the background; poll export_status()).
+void start_export(ExportJob job);
+ExportStatus export_status();
+void cancel_export();
+bool format_supported(AudioFormat f); // native: needs ffmpeg for non-WAV
+bool video_supported();
 } // namespace platform

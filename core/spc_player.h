@@ -58,7 +58,18 @@ struct PlayerSettings {
     int default_fade_ms = 10000;    // FADELENG
     bool silence_detect = true;     // stop after silence (WAITLENG)
     int silence_ms = 3000;
+    int force_length_ms = 0;  // >0 overrides tag/default length (used by export)
+    int force_fade_ms = -1;   // >=0 overrides tag/default fade (used by export)
 };
+
+// Per-voice output written by render(): for each output frame, 8 voices x
+// {left, right, scope}. left/right are the voice as heard (panned, no echo);
+// scope is a mono view of the voice scaled by its volume. Muting is ignored.
+constexpr int kVoiceOutStride = 24;
+
+// Live scope ring channels: 0 = master L, 1 = master R, 2..9 = voice 1..8.
+constexpr int kScopeChannels = 10;
+constexpr int kScopeRing = 1 << 15;
 
 class SpcPlayer {
 public:
@@ -84,7 +95,18 @@ public:
 
     // Fills `frames` stereo int16 frames at the output rate. Outputs silence
     // when paused/unloaded.
-    void render(int16_t* out, int frames);
+    // voice_out (optional) receives frames * kVoiceOutStride floats in the
+    // same scale as `out` (before the master volume knob).
+    void render(int16_t* out, int frames, float* voice_out = nullptr);
+
+    // Live oscilloscope data (pre-volume, includes amp and fade).
+    uint64_t scope_written();
+    // Copies the n frames ending at `end` (exclusive) of channel c; frames that
+    // are not available (too old / not yet written) are zero.
+    void read_scope(int c, uint64_t end, int n, float* dst);
+
+    std::vector<uint8_t> file_data();
+    std::string file_name();
 
     // consume=true resets the peak/key-on accumulators (call once per UI frame).
     PlayerSnapshot snapshot(bool consume = true);
@@ -117,7 +139,14 @@ private:
     size_t src_frames_ = 0;
     size_t src_read_ = 0; // integer frame index of interpolation base
     double frac_ = 0;
-    float hist_[4][2] = {}; // last 4 source frames for cubic interpolation
+    static constexpr int kSrcCh = 2 + kVoiceOutStride; // master L/R + voice taps
+    float hist_[4][kSrcCh] = {}; // last 4 source frames for cubic interpolation
+    std::vector<int16_t> tap_ring_;  // DSP voice tap ring
+    std::vector<float> src_voice_;   // voice taps for the current chunk
+    unsigned tap_read_ = 0;
+    float voice_gain_[2] = {1, 1};   // main volume applied to stems (per chunk)
+    std::vector<float> scope_;       // kScopeChannels x kScopeRing
+    uint64_t scope_pos_ = 0;
 
     // indicator accumulation
     int prev_envx_[8] = {};

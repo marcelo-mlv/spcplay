@@ -121,6 +121,7 @@ public:
 
 	uint8_t* smp_ram() { return m.ram.ram; }
 	int dsp_reg( int addr ) const { return dsp.read( addr ); } // spcplay: indicator access
+	Spc_Dsp& dsp_ref() { return dsp; } // spcplay: voice tap access
 
 	void run_until( time_t t ) { run_until_( t ); }
 public:

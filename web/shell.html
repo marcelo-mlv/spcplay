@@ -68,6 +68,182 @@
     e.preventDefault(); dragDepth = 0; drop.classList.remove("show");
     if (e.dataTransfer && e.dataTransfer.files.length) sendFiles([...e.dataTransfer.files]);
   });
+
+  // ------------------------------------------------------------ export
+  // Driven from C++ (platform_web.cpp). Audio: WAV / MP3 (lamejs), several
+  // files are zipped. Video: WebCodecs H.264 (+ AAC or Opus) muxed into MP4.
+  const scriptCache = {};
+  function loadScript(src) {
+    if (!scriptCache[src]) scriptCache[src] = new Promise((ok, fail) => {
+      const el = document.createElement("script");
+      el.src = src; el.onload = ok; el.onerror = () => fail(new Error("Cannot load " + src));
+      document.head.appendChild(el);
+    });
+    return scriptCache[src];
+  }
+  const yieldUI = () => new Promise((r) => setTimeout(r, 0));
+
+  function download(blob, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  }
+
+  function wavBytes(pcm, channels, rate) {
+    const h = new DataView(new ArrayBuffer(44));
+    const bytes = pcm.length * 2;
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) h.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, "RIFF"); h.setUint32(4, 36 + bytes, true); str(8, "WAVEfmt ");
+    h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, channels, true);
+    h.setUint32(24, rate, true); h.setUint32(28, rate * channels * 2, true);
+    h.setUint16(32, channels * 2, true); h.setUint16(34, 16, true);
+    str(36, "data"); h.setUint32(40, bytes, true);
+    return [new Uint8Array(h.buffer), new Uint8Array(pcm.buffer, pcm.byteOffset, bytes)];
+  }
+
+  async function mp3Bytes(pcm, channels, rate, kbps) {
+    await loadScript("vendor/lame.min.js");
+    const enc = new lamejs.Mp3Encoder(channels, rate, kbps);
+    const frames = pcm.length / channels, block = 1152 * 20, parts = [];
+    let left = pcm, right = null;
+    if (channels === 2) {
+      left = new Int16Array(frames); right = new Int16Array(frames);
+      for (let i = 0; i < frames; i++) { left[i] = pcm[2 * i]; right[i] = pcm[2 * i + 1]; }
+    }
+    for (let i = 0; i < frames; i += block) {
+      const l = left.subarray(i, i + block);
+      const out = channels === 2 ? enc.encodeBuffer(l, right.subarray(i, i + block)) : enc.encodeBuffer(l);
+      if (out.length) parts.push(new Uint8Array(out));
+      if ((i / block) % 20 === 0) await yieldUI();
+    }
+    const end = enc.flush();
+    if (end.length) parts.push(new Uint8Array(end));
+    return parts;
+  }
+
+  // Minimal ZIP writer (stored, no compression).
+  const crcTable = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  function crc32(parts) { let c = 0xFFFFFFFF; for (const p of parts) for (let i = 0; i < p.length; i++) c = crcTable[(c ^ p[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function zipBlob(files) {  // files: [{name, parts: Uint8Array[]}]
+    const out = [], central = []; let offset = 0;
+    for (const f of files) {
+      const name = new TextEncoder().encode(f.name);
+      const size = f.parts.reduce((n, p) => n + p.length, 0), crc = crc32(f.parts);
+      const lh = new DataView(new ArrayBuffer(30));
+      lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true); lh.setUint16(12, 0x5A21, true);
+      lh.setUint32(14, crc, true); lh.setUint32(18, size, true); lh.setUint32(22, size, true); lh.setUint16(26, name.length, true);
+      out.push(new Uint8Array(lh.buffer), name, ...f.parts);
+      const ch = new DataView(new ArrayBuffer(46));
+      ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true); ch.setUint16(14, 0x5A21, true);
+      ch.setUint32(16, crc, true); ch.setUint32(20, size, true); ch.setUint32(24, size, true); ch.setUint16(28, name.length, true);
+      ch.setUint32(42, offset, true);
+      central.push(new Uint8Array(ch.buffer), name);
+      offset += 30 + name.length + size;
+    }
+    const csize = central.reduce((n, p) => n + p.length, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+    end.setUint32(12, csize, true); end.setUint32(16, offset, true);
+    return new Blob([...out, ...central, new Uint8Array(end.buffer)], {type: "application/zip"});
+  }
+
+  async function exportAudio(format, rate, kbps, ntracks, base) {
+    let n = 0;
+    while (Module._exp_step()) if (++n % 30 === 0) await yieldUI();
+    if (Module._exp_cancelled()) throw new Error("cancelled");
+    const ext = format === 2 ? ".mp3" : ".wav", files = [];
+    for (let t = 0; t < ntracks; t++) {
+      Module.ccall("exp_message", null, ["string"], [`Encoding ${t + 1} / ${ntracks}...`]);
+      await yieldUI();
+      const ptr = Module._exp_track_ptr(t), len = Module._exp_track_len(t), ch = Module._exp_track_channels(t);
+      const pcm = new Int16Array(Module.HEAPU8.buffer, ptr, len).slice();
+      const parts = format === 2 ? await mp3Bytes(pcm, ch, rate, kbps) : wavBytes(pcm, ch, rate);
+      const name = ntracks > 1 ? `${base} - ${Module.UTF8ToString(Module._exp_track_name(t))}${ext}` : base + ext;
+      files.push({name, parts});
+      Module._exp_set_progress(0.97 + 0.03 * (t + 1) / ntracks);
+    }
+    if (files.length === 1) download(new Blob(files[0].parts, {type: format === 2 ? "audio/mpeg" : "audio/wav"}), files[0].name);
+    else download(zipBlob(files), base + " (stems).zip");
+    return files.length === 1 ? "Downloaded " + files[0].name : "Downloaded " + base + " (stems).zip";
+  }
+
+  async function exportVideo(w, h, fps, rate, base) {
+    if (typeof VideoEncoder === "undefined") throw new Error("this browser has no WebCodecs video encoder");
+    await loadScript("vendor/mp4-muxer.min.js");
+    const bitrate = Math.round(w * h * fps * 0.12);
+    // H.264 first (best compatibility); VP9 / AV1 in MP4 where H.264 is unavailable
+    let vcfg = null, vcodec = null;
+    const candidates = [["avc1.640034", "avc"], ["avc1.640033", "avc"], ["avc1.640032", "avc"], ["avc1.64002A", "avc"],
+                        ["avc1.640028", "avc"], ["avc1.4D0028", "avc"], ["avc1.42E028", "avc"],
+                        ["vp09.00.51.08", "vp9"], ["vp09.00.41.08", "vp9"], ["av01.0.12M.08", "av1"], ["av01.0.08M.08", "av1"]];
+    for (const [codec, name] of candidates) {
+      const c = {codec, width: w, height: h, bitrate, framerate: fps};
+      try { if ((await VideoEncoder.isConfigSupported(c)).supported) { vcfg = c; vcodec = name; break; } } catch (e) {}
+    }
+    if (!vcfg) throw new Error(`video encoding at ${w}x${h} is not supported by this browser`);
+    let acfg = null, acodec = null;
+    if (typeof AudioEncoder !== "undefined") {
+      for (const [codec, name] of [["mp4a.40.2", "aac"], ["opus", "opus"]]) {
+        const c = {codec, sampleRate: rate, numberOfChannels: 2, bitrate: codec === "opus" ? 192000 : 256000};
+        try { if ((await AudioEncoder.isConfigSupported(c)).supported) { acfg = c; acodec = name; break; } } catch (e) {}
+      }
+    }
+    const muxer = new Mp4Muxer.Muxer({
+      target: new Mp4Muxer.ArrayBufferTarget(),
+      video: {codec: vcodec, width: w, height: h, frameRate: fps},
+      audio: acfg ? {codec: acodec, sampleRate: rate, numberOfChannels: 2} : undefined,
+      fastStart: "in-memory",
+    });
+    let failure = null;
+    const venc = new VideoEncoder({output: (c, m) => muxer.addVideoChunk(c, m), error: (e) => failure = e});
+    venc.configure(vcfg);
+    const aenc = acfg ? new AudioEncoder({output: (c, m) => muxer.addAudioChunk(c, m), error: (e) => failure = e}) : null;
+    if (aenc) aenc.configure(acfg);
+
+    let f = 0, samples = 0;
+    const frameBytes = w * h * 4;
+    while (Module._exp_step()) {
+      if (failure) throw failure;
+      const rgba = new Uint8Array(Module.HEAPU8.buffer, Module._exp_frame(), frameBytes);
+      const frame = new VideoFrame(rgba, {format: "RGBA", codedWidth: w, codedHeight: h,
+                                          timestamp: Math.round(f * 1e6 / fps), duration: Math.round(1e6 / fps)});
+      venc.encode(frame, {keyFrame: f % (fps * 2) === 0});
+      frame.close();
+      if (aenc) {
+        const len = Module._exp_step_audio_len();
+        const pcm = new Int16Array(Module.HEAPU8.buffer, Module._exp_step_audio(), len).slice();
+        const ad = new AudioData({format: "s16", sampleRate: rate, numberOfChannels: 2, numberOfFrames: len / 2,
+                                  timestamp: Math.round(samples * 1e6 / rate), data: pcm});
+        aenc.encode(ad);
+        ad.close();
+        samples += len / 2;
+      }
+      f++;
+      while (venc.encodeQueueSize > 6) await new Promise((r) => setTimeout(r, 1));
+      if (f % 3 === 0) await yieldUI();
+    }
+    if (Module._exp_cancelled()) { venc.close(); if (aenc) aenc.close(); throw new Error("cancelled"); }
+    Module.ccall("exp_message", null, ["string"], ["Finishing MP4..."]);
+    await venc.flush();
+    if (aenc) await aenc.flush();
+    if (failure) throw failure;
+    muxer.finalize();
+    download(new Blob([muxer.target.buffer], {type: "video/mp4"}), base + ".mp4");
+    return `Downloaded ${base}.mp4 (${vcodec === "avc" ? "H.264" : vcodec.toUpperCase()} + ${acodec ? acodec.toUpperCase() : "no audio"})`;
+  }
+
+  window.spcExportRun = async (kind, format, w, h, fps, rate, kbps, ntracks, base) => {
+    try {
+      const msg = kind === 1 ? await exportVideo(w, h, fps, rate, base) : await exportAudio(format, rate, kbps, ntracks, base);
+      Module.ccall("exp_done", null, ["number", "string"], [1, msg]);
+    } catch (e) {
+      console.error(e);
+      Module.ccall("exp_done", null, ["number", "string"], [0, "Export failed: " + (e && e.message ? e.message : e)]);
+    }
+  };
 </script>
 {{{ SCRIPT }}}
 </body>
